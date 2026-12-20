@@ -42,10 +42,12 @@ set(FLUXGS_SOURCES
     src/exporter.cpp
 )
 
-# Phase 2 will add src/flux_ops.cu
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/flux_ops.cu")
-    list(APPEND FLUXGS_SOURCES src/flux_ops.cu)
-endif()
+# Phase 2 & 3 Flux-GS modules
+foreach(EXTRA_SRC src/flux_ops.cu src/flux_mlp.cu)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${EXTRA_SRC}")
+        list(APPEND FLUXGS_SOURCES "${EXTRA_SRC}")
+    endif()
+endforeach()
 
 add_executable(fluxgs ${FLUXGS_SOURCES})
 

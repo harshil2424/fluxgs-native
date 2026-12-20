@@ -16,6 +16,7 @@
 
 #include "colmap_reader.hpp"
 #include "exporter.hpp"
+#include "flux_mlp.cuh"
 #include "flux_ops.cuh"
 #include "gaussians.cuh"
 #include "rasterizer.cuh"
@@ -44,6 +45,9 @@ struct CliOptions {
     float loss_thresh = 0.1f;
     float imp_quantile = 0.6f;
     float prune_quantile = 0.1f;
+    float mlp_lr = 1e-3f;
+    bool enable_mlp = true;
+    bool export_json = true;
     bool white_bg = false;
 };
 
@@ -69,6 +73,9 @@ void print_usage(const char* argv0) {
         "  --loss-thresh <float>        Normalized pixel error threshold (default: 0.1)\n"
         "  --imp-quantile <float>       Densify importance quantile (default: 0.6)\n"
         "  --prune-quantile <float>     Pruning error quantile (default: 0.1)\n"
+        "  --mlp-lr <float>             4-layer SH MLP learning rate (default: 0.001)\n"
+        "  --no-mlp                     Disable attribute-conditioned SH enhancement MLP\n"
+        "  --no-json                    Skip mobile quantized scene.json export\n"
         "  --white-bg                   Use white background instead of black\n"
         "  --help                       Show this message\n",
         argv0
@@ -121,6 +128,12 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.imp_quantile = std::strtof(need_val("--imp-quantile"), nullptr);
         } else if (arg == "--prune-quantile") {
             opts.prune_quantile = std::strtof(need_val("--prune-quantile"), nullptr);
+        } else if (arg == "--mlp-lr") {
+            opts.mlp_lr = std::strtof(need_val("--mlp-lr"), nullptr);
+        } else if (arg == "--no-mlp") {
+            opts.enable_mlp = false;
+        } else if (arg == "--no-json") {
+            opts.export_json = false;
         } else if (arg == "--white-bg") {
             opts.white_bg = true;
         } else if (arg == "--help" || arg == "-h") {
@@ -243,7 +256,18 @@ int main(int argc, char** argv) {
         hp.max_gaussians = static_cast<size_t>(opts.max_gaussians);
 
         fluxgs::Rasterizer rasterizer;
+        fluxgs::ShEnhancementMLP sh_mlp;
+        fluxgs::DeviceBuffer<float> eff_dc_r, eff_dc_g, eff_dc_b, eff_l1;
         fluxgs::DeviceBuffer<float> flux_importance;
+        int mlp_step = 0;
+
+        auto swap_effective_sh = [&]() {
+            std::swap(model.sh_dc_r, eff_dc_r);
+            std::swap(model.sh_dc_g, eff_dc_g);
+            std::swap(model.sh_dc_b, eff_dc_b);
+            std::swap(model.sh_l1, eff_l1);
+        };
+
         std::mt19937 rng(opts.seed);
         std::vector<size_t> order(views.size());
         std::iota(order.begin(), order.end(), 0);
@@ -268,9 +292,20 @@ int main(int argc, char** argv) {
                 ++model.active_sh_degree;
             }
 
-            const fluxgs::StepMetrics m = rasterizer.forward_backward(
-                model, view.cam, view.image.pixels.data(), hp.lambda_dssim
-            );
+            fluxgs::StepMetrics m;
+            if (sh_mlp.is_initialized()) {
+                sh_mlp.forward_to_effective(model, eff_dc_r, eff_dc_g, eff_dc_b, eff_l1);
+                swap_effective_sh();
+                m = rasterizer.forward_backward(
+                    model, view.cam, view.image.pixels.data(), hp.lambda_dssim
+                );
+                swap_effective_sh();
+                sh_mlp.backward_and_step(model, ++mlp_step, opts.mlp_lr);
+            } else {
+                m = rasterizer.forward_backward(
+                    model, view.cam, view.image.pixels.data(), hp.lambda_dssim
+                );
+            }
             rasterizer.adam_step(model, iter, hp);
 
             if (!ema_init) {
@@ -368,6 +403,13 @@ int main(int argc, char** argv) {
                     mc.vram_before_mb, mc.vram_after_mb, mc.vram_after_mb - mc.vram_before_mb,
                     static_cast<double>(model.total_bytes()) / (1024.0 * 1024.0)
                 );
+                if (opts.enable_mlp && !sh_mlp.is_initialized()) {
+                    sh_mlp.init(opts.seed + 2026u);
+                    std::printf(
+                        "  [flux-mlp @ %d] Enabled 4-layer SH enhancement MLP (%zu params, lr=%.4g)\n",
+                        iter, fluxgs::ShEnhancementMLP::kNumParams, opts.mlp_lr
+                    );
+                }
                 std::fflush(stdout);
             }
 
@@ -389,10 +431,26 @@ int main(int argc, char** argv) {
 
         CUDA_CHECK(cudaDeviceSynchronize());
 
-        // 5) Export scene.ply.
+        // 5) Statically bake 4-layer SH enhancement MLP into SH0+SH1 before export.
+        bool mlp_baked = false;
+        if (sh_mlp.is_initialized()) {
+            const float mean_off = sh_mlp.bake_into_model(model);
+            mlp_baked = true;
+            std::printf(
+                "[flux-mlp] Statically baked SH1 offset (mean |delta| = %.6f) — zero runtime mobile cost\n",
+                mean_off
+            );
+            sh_mlp.release_all();
+            eff_dc_r.free(); eff_dc_g.free(); eff_dc_b.free(); eff_l1.free();
+        }
+
+        // 6) Export scene.ply and quantized mobile scene.json.
         const std::filesystem::path out_dir(opts.output_dir);
         std::filesystem::create_directories(out_dir);
         fluxgs::export_ply(model, out_dir / "scene.ply");
+        if (opts.export_json) {
+            fluxgs::export_scene_json(model, out_dir / "scene.json", mlp_baked);
+        }
 
         const double total_sec = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_start
