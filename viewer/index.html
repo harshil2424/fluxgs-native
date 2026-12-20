@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>fluxgs-native WebGL2 Viewer</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0b0d12; color: #e8ecf1; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #hud {
+    position: fixed; top: 12px; left: 12px; z-index: 10;
+    background: rgba(15, 18, 26, 0.72); backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,0.12); border-radius: 10px;
+    padding: 10px 14px; font-size: 12px; line-height: 1.5; max-width: 300px;
+  }
+  #hud .title { font-weight: 600; font-size: 13px; color: #fff; margin-bottom: 4px; }
+  #hud .muted { color: #9aa4b2; }
+  #controls {
+    position: fixed; top: 12px; right: 12px; z-index: 10; display: flex; gap: 8px;
+  }
+  .btn {
+    background: rgba(15, 18, 26, 0.78); color: #e8ecf1;
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 8px;
+    padding: 7px 12px; font-size: 12px; cursor: pointer; backdrop-filter: blur(8px);
+  }
+  .btn:hover { background: rgba(40, 48, 68, 0.9); }
+  #drop {
+    position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px;
+    background: rgba(11, 13, 18, 0.86); text-align: center; padding: 24px;
+  }
+  #drop.hidden { display: none; }
+  #drop .box {
+    border: 2px dashed rgba(120, 170, 255, 0.45); border-radius: 16px;
+    padding: 36px 44px; max-width: 440px; background: rgba(18, 23, 35, 0.7);
+  }
+  #drop h1 { font-size: 18px; margin-bottom: 8px; }
+  #drop p { font-size: 13px; color: #9aa4b2; margin-bottom: 16px; }
+  #hint {
+    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    font-size: 11px; color: rgba(232,236,241,0.55); pointer-events: none;
+    background: rgba(11,13,18,0.45); padding: 4px 10px; border-radius: 999px;
+  }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+
+<div id="hud">
+  <div class="title">fluxgs-native Viewer</div>
+  <div id="stats" class="muted">No scene loaded</div>
+</div>
+
+<div id="controls">
+  <button class="btn" id="openBtn">Open scene.json</button>
+  <button class="btn" id="resetBtn">Reset View</button>
+  <input id="fileInput" type="file" accept=".json,application/json" hidden />
+</div>
+
+<div id="drop">
+  <div class="box">
+    <h1>Drop <code>scene.json</code> here</h1>
+    <p>Zero-dependency WebGL2 viewer for <code>fluxgs-native-q1</code> quantized scenes. No WASM or server required.</p>
+    <button class="btn" id="dropOpenBtn">Choose File</button>
+  </div>
+</div>
+
+<div id="hint">Drag: Orbit &nbsp;|&nbsp; Right-drag / Shift+drag: Pan &nbsp;|&nbsp; Scroll / Pinch: Zoom</div>
+
+<script>
+(() => {
+  "use strict";
+  const canvas = document.getElementById("glcanvas");
+  const statsEl = document.getElementById("stats");
+  const dropEl = document.getElementById("drop");
+  const fileInput = document.getElementById("fileInput");
+
+  const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: false });
+  if (!gl) {
+    statsEl.textContent = "WebGL2 is not supported in this browser.";
+    return;
+  }
+
+  // --- Shaders (EWA 2D covariance + SH1 view-dependent color) ---
+  const vsSource = `#version 300 es
+  precision highp float;
+
+  in vec2 a_quad;
+  in vec3 a_pos;
+  in vec3 a_scale;
+  in vec4 a_rot;     // (w, x, y, z)
+  in vec4 a_color;   // (dc_rgb, opacity)
+  in vec3 a_sh1_r;
+  in vec3 a_sh1_g;
+  in vec3 a_sh1_b;
+
+  uniform mat3 u_view_R;    // row-major passed transposed = column-major world->cam
+  uniform vec3 u_view_t;
+  uniform vec3 u_cam_pos;
+  uniform vec2 u_focal;
+  uniform vec2 u_viewport;
+
+  out vec2 v_offset;
+  out vec4 v_color;
+  out vec3 v_conic;
+
+  const float SH_C1 = 0.4886025119029199;
+
+  mat3 quatToMat(vec4 q) {
+    float w = q.x, x = q.y, y = q.z, z = q.w;
+    return mat3(
+      1.0 - 2.0*(y*y + z*z), 2.0*(x*y + w*z),       2.0*(x*z - w*y),
+      2.0*(x*y - w*z),       1.0 - 2.0*(x*x + z*z), 2.0*(y*z + w*x),
+      2.0*(x*z + w*y),       2.0*(y*z - w*x),       1.0 - 2.0*(x*x + y*y)
+    );
+  }
+
+  void main() {
+    vec3 p_cam = u_view_R * a_pos + u_view_t;
+    if (p_cam.z <= 0.15) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      v_color = vec4(0.0);
+      return;
+    }
+
+    float inv_z = 1.0 / p_cam.z;
+    vec2 center_px = vec2(
+      u_focal.x * p_cam.x * inv_z + 0.5 * u_viewport.x,
+      u_focal.y * p_cam.y * inv_z + 0.5 * u_viewport.y
+    );
+
+    mat3 Rq = quatToMat(a_rot);
+    mat3 M = mat3(Rq[0] * a_scale.x, Rq[1] * a_scale.y, Rq[2] * a_scale.z);
+    mat3 S = M * transpose(M);
+
+    float tx = clamp(p_cam.x * inv_z, -1.3 * (0.5 * u_viewport.x / u_focal.x), 1.3 * (0.5 * u_viewport.x / u_focal.x)) * p_cam.z;
+    float ty = clamp(p_cam.y * inv_z, -1.3 * (0.5 * u_viewport.y / u_focal.y), 1.3 * (0.5 * u_viewport.y / u_focal.y)) * p_cam.z;
+    float inv_z2 = inv_z * inv_z;
+
+    mat3 J = mat3(
+      u_focal.x * inv_z,  0.0,               0.0,
+      0.0,                u_focal.y * inv_z, 0.0,
+      -u_focal.x * tx * inv_z2, -u_focal.y * ty * inv_z2, 0.0
+    );
+    mat3 T = J * u_view_R;
+    mat3 cov = T * S * transpose(T);
+
+    float a = cov[0][0] + 0.3;
+    float b = cov[0][1];
+    float c = cov[1][1] + 0.3;
+    float det = a * c - b * b;
+    if (det <= 1e-8) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      v_color = vec4(0.0);
+      return;
+    }
+
+    float inv_det = 1.0 / det;
+    v_conic = vec3(c * inv_det, -b * inv_det, a * inv_det);
+
+    float mid = 0.5 * (a + c);
+    float disc = sqrt(max(0.1, mid * mid - det));
+    float rad = ceil(3.0 * sqrt(max(mid + disc, 0.1)));
+    rad = min(rad, 512.0);
+
+    vec2 off = a_quad * rad;
+    vec2 px = center_px + off;
+    vec2 ndc = vec2(
+      (px.x / u_viewport.x) * 2.0 - 1.0,
+      1.0 - (px.y / u_viewport.y) * 2.0
+    );
+
+    vec3 d = normalize(a_pos - u_cam_pos);
+    vec3 sh_basis = vec3(-SH_C1 * d.y, SH_C1 * d.z, -SH_C1 * d.x);
+    vec3 rgb = a_color.rgb + vec3(dot(a_sh1_r, sh_basis), dot(a_sh1_g, sh_basis), dot(a_sh1_b, sh_basis));
+    rgb = clamp(rgb, 0.0, 1.0);
+
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    v_offset = off;
+    v_color = vec4(rgb, a_color.a);
+  }`;
+
+  const fsSource = `#version 300 es
+  precision highp float;
+
+  in vec2 v_offset;
+  in vec4 v_color;
+  in vec3 v_conic;
+  out vec4 fragColor;
+
+  void main() {
+    float power = -0.5 * (v_conic.x * v_offset.x * v_offset.x + v_conic.z * v_offset.y * v_offset.y) - v_conic.y * v_offset.x * v_offset.y;
+    if (power > 0.0) discard;
+    float alpha = min(0.99, v_color.a * exp(power));
+    if (alpha < 1.0 / 255.0) discard;
+    fragColor = vec4(v_color.rgb * alpha, alpha);
+  }`;
+
+  function compileShader(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(s) || "Shader compile error");
+    }
+    return s;
+  }
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, vsSource));
+  gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, fsSource));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(prog) || "Program link error");
+  }
+  gl.useProgram(prog);
+
+  const loc = {
+    quad: gl.getAttribLocation(prog, "a_quad"),
+    pos: gl.getAttribLocation(prog, "a_pos"),
+    scale: gl.getAttribLocation(prog, "a_scale"),
+    rot: gl.getAttribLocation(prog, "a_rot"),
+    color: gl.getAttribLocation(prog, "a_color"),
+    sh1r: gl.getAttribLocation(prog, "a_sh1_r"),
+    sh1g: gl.getAttribLocation(prog, "a_sh1_g"),
+    sh1b: gl.getAttribLocation(prog, "a_sh1_b"),
+    viewR: gl.getUniformLocation(prog, "u_view_R"),
+    viewT: gl.getUniformLocation(prog, "u_view_t"),
+    camPos: gl.getUniformLocation(prog, "u_cam_pos"),
+    focal: gl.getUniformLocation(prog, "u_focal"),
+    viewport: gl.getUniformLocation(prog, "u_viewport"),
+  };
+
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+
+  const quadBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(loc.quad);
+  gl.vertexAttribPointer(loc.quad, 2, gl.FLOAT, false, 0, 0);
+
+  function makeInstBuf(attrLoc, comps) {
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(attrLoc);
+    gl.vertexAttribPointer(attrLoc, comps, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribDivisor(attrLoc, 1);
+    return buf;
+  }
+
+  const bufs = {
+    pos: makeInstBuf(loc.pos, 3),
+    scale: makeInstBuf(loc.scale, 3),
+    rot: makeInstBuf(loc.rot, 4),
+    color: makeInstBuf(loc.color, 4),
+    sh1r: makeInstBuf(loc.sh1r, 3),
+    sh1g: makeInstBuf(loc.sh1g, 3),
+    sh1b: makeInstBuf(loc.sh1b, 3),
+  };
+
+  // --- Scene state ---
+  let N = 0;
+  let sceneName = "";
+  let src = null; // unpacked Float32Arrays
+  let sorted = null; // reordered Float32Arrays uploaded to GPU
+  let order = null;
+  let depths = null;
+  let sceneCenter = [0, 0, 0];
+  let sceneRadius = 4;
+
+  // Orbit camera state (COLMAP convention: +Y down, +Z forward)
+  let cam = { yaw: 0.4, pitch: -0.15, dist: 5.0, target: [0, 0, 0] };
+  let lastSortKey = "";
+
+  function resetCamera() {
+    cam.yaw = 0.0;
+    cam.pitch = -0.1;
+    cam.dist = Math.max(sceneRadius * 1.4, 1.0);
+    cam.target = sceneCenter.slice();
+    lastSortKey = "";
+  }
+
+  function getCameraMatrices() {
+    const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+    // Orbit position around target
+    const eye = [
+      cam.target[0] + cam.dist * cp * sy,
+      cam.target[1] + cam.dist * sp,
+      cam.target[2] - cam.dist * cp * cy,
+    ];
+    // Forward (+Z in COLMAP) points eye -> target
+    let fx = cam.target[0] - eye[0], fy = cam.target[1] - eye[1], fz = cam.target[2] - eye[2];
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    fx /= fl; fy /= fl; fz /= fl;
+    // World up in COLMAP is -Y
+    const ux = 0, uy = -1, uz = 0;
+    // Right = up x forward
+    let rx = uy * fz - uz * fy, ry = uz * fx - ux * fz, rz = ux * fy - uy * fx;
+    const rl = Math.hypot(rx, ry, rz) || 1;
+    rx /= rl; ry /= rl; rz /= rl;
+    // True down (+Y) = forward x right
+    const dx = fy * rz - fz * ry, dy = fz * rx - fx * rz, dz = fx * ry - fy * rx;
+    // Column-major 3x3 world->camera matrix (rows are right, down, forward)
+    const R = new Float32Array([
+      rx, dx, fx,
+      ry, dy, fy,
+      rz, dz, fz,
+    ]);
+    const t = new Float32Array([
+      -(rx * eye[0] + ry * eye[1] + rz * eye[2]),
+      -(dx * eye[0] + dy * eye[1] + dz * eye[2]),
+      -(fx * eye[0] + fy * eye[1] + fz * eye[2]),
+    ]);
+    return { R, t, eye, fwd: [fx, fy, fz] };
+  }
+
+  // Fast 16-bit counting sort back-to-front by view-space depth
+  function sortAndUpload(fwd, eye) {
+    if (!N) return;
+    const pos = src.pos;
+    let minZ = Infinity, maxZ = -Infinity;
+    for (let i = 0; i < N; i++) {
+      const z = (pos[i*3] - eye[0]) * fwd[0] + (pos[i*3+1] - eye[1]) * fwd[1] + (pos[i*3+2] - eye[2]) * fwd[2];
+      depths[i] = z;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const BINS = 65536;
+    const counts = new Uint32Array(BINS);
+    const invRange = (BINS - 1) / Math.max(maxZ - minZ, 1e-6);
+    for (let i = 0; i < N; i++) {
+      const b = Math.max(0, Math.min(BINS - 1, ((depths[i] - minZ) * invRange) | 0));
+      counts[BINS - 1 - b]++; // back-to-front
+    }
+    let sum = 0;
+    for (let b = 0; b < BINS; b++) {
+      const c = counts[b];
+      counts[b] = sum;
+      sum += c;
+    }
+    for (let i = 0; i < N; i++) {
+      const b = Math.max(0, Math.min(BINS - 1, ((depths[i] - minZ) * invRange) | 0));
+      order[counts[BINS - 1 - b]++] = i;
+    }
+
+    for (let d = 0; d < N; d++) {
+      const s = order[d];
+      const s3 = s * 3, d3 = d * 3, s4 = s * 4, d4 = d * 4;
+      sorted.pos[d3] = src.pos[s3]; sorted.pos[d3+1] = src.pos[s3+1]; sorted.pos[d3+2] = src.pos[s3+2];
+      sorted.scale[d3] = src.scale[s3]; sorted.scale[d3+1] = src.scale[s3+1]; sorted.scale[d3+2] = src.scale[s3+2];
+      sorted.rot[d4] = src.rot[s4]; sorted.rot[d4+1] = src.rot[s4+1]; sorted.rot[d4+2] = src.rot[s4+2]; sorted.rot[d4+3] = src.rot[s4+3];
+      sorted.color[d4] = src.color[s4]; sorted.color[d4+1] = src.color[s4+1]; sorted.color[d4+2] = src.color[s4+2]; sorted.color[d4+3] = src.color[s4+3];
+      sorted.sh1r[d3] = src.sh1r[s3]; sorted.sh1r[d3+1] = src.sh1r[s3+1]; sorted.sh1r[d3+2] = src.sh1r[s3+2];
+      sorted.sh1g[d3] = src.sh1g[s3]; sorted.sh1g[d3+1] = src.sh1g[s3+1]; sorted.sh1g[d3+2] = src.sh1g[s3+2];
+      sorted.sh1b[d3] = src.sh1b[s3]; sorted.sh1b[d3+1] = src.sh1b[s3+1]; sorted.sh1b[d3+2] = src.sh1b[s3+2];
+    }
+
+    for (const k of Object.keys(bufs)) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, bufs[k]);
+      gl.bufferData(gl.ARRAY_BUFFER, sorted[k], gl.DYNAMIC_DRAW);
+    }
+  }
+
+  function parseSceneJson(arrayBuffer, name) {
+    const dv = new DataView(arrayBuffer);
+    const jsonLen = dv.getUint32(0, true);
+    const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(arrayBuffer, 4, jsonLen)));
+    if (meta.format !== "fluxgs-native-q1") {
+      throw new Error(`Unsupported format "${meta.format}" (expected "fluxgs-native-q1").`);
+    }
+    const base = 4 + jsonLen;
+    const n = meta.num_gaussians;
+    const getU16 = (desc) => new Uint16Array(arrayBuffer, base + desc.offset, desc.length / 2);
+    const getU8  = (desc) => new Uint8Array(arrayBuffer, base + desc.offset, desc.length);
+
+    const qxyz = getU16(meta.xyz);
+    const qscale = getU8(meta.scale);
+    const qrot = getU8(meta.rotation);
+    const qop = getU8(meta.opacity);
+    const qdc = getU8(meta.sh_dc);
+    const qsh1 = getU8(meta.sh_l1);
+
+    const xMin = meta.quant.xyz.min, xScale = meta.quant.xyz.scale;
+    const sMin = meta.quant.scale_log.min, sScale = meta.quant.scale_log.scale;
+    const hMin = meta.quant.sh_l1.min, hScale = meta.quant.sh_l1.scale;
+
+    src = {
+      pos: new Float32Array(n * 3),
+      scale: new Float32Array(n * 3),
+      rot: new Float32Array(n * 4),
+      color: new Float32Array(n * 4),
+      sh1r: new Float32Array(n * 3),
+      sh1g: new Float32Array(n * 3),
+      sh1b: new Float32Array(n * 3),
+    };
+    sorted = {
+      pos: new Float32Array(n * 3),
+      scale: new Float32Array(n * 3),
+      rot: new Float32Array(n * 4),
+      color: new Float32Array(n * 4),
+      sh1r: new Float32Array(n * 3),
+      sh1g: new Float32Array(n * 3),
+      sh1b: new Float32Array(n * 3),
+    };
+
+    let cx = 0, cy = 0, cz = 0;
+    const xs = [], ys = [], zs = [];
+    const stride = Math.max(1, (n / 4096) | 0);
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3, i4 = i * 4, i9 = i * 9;
+      const px = xMin[0] + (qxyz[i3]   / 65535) * xScale[0];
+      const py = xMin[1] + (qxyz[i3+1] / 65535) * xScale[1];
+      const pz = xMin[2] + (qxyz[i3+2] / 65535) * xScale[2];
+      src.pos[i3] = px; src.pos[i3+1] = py; src.pos[i3+2] = pz;
+      if (i % stride === 0) { xs.push(px); ys.push(py); zs.push(pz); }
+
+      src.scale[i3]   = Math.exp(sMin + (qscale[i3]   / 255) * sScale);
+      src.scale[i3+1] = Math.exp(sMin + (qscale[i3+1] / 255) * sScale);
+      src.scale[i3+2] = Math.exp(sMin + (qscale[i3+2] / 255) * sScale);
+
+      let rw = (qrot[i4]   / 255) * 2 - 1;
+      let rx = (qrot[i4+1] / 255) * 2 - 1;
+      let ry = (qrot[i4+2] / 255) * 2 - 1;
+      let rz = (qrot[i4+3] / 255) * 2 - 1;
+      const ql = Math.hypot(rw, rx, ry, rz) || 1;
+      src.rot[i4] = rw/ql; src.rot[i4+1] = rx/ql; src.rot[i4+2] = ry/ql; src.rot[i4+3] = rz/ql;
+
+      src.color[i4]   = qdc[i3]   / 255;
+      src.color[i4+1] = qdc[i3+1] / 255;
+      src.color[i4+2] = qdc[i3+2] / 255;
+      src.color[i4+3] = qop[i]    / 255;
+
+      src.sh1r[i3]   = hMin + (qsh1[i9]   / 255) * hScale;
+      src.sh1r[i3+1] = hMin + (qsh1[i9+1] / 255) * hScale;
+      src.sh1r[i3+2] = hMin + (qsh1[i9+2] / 255) * hScale;
+      src.sh1g[i3]   = hMin + (qsh1[i9+3] / 255) * hScale;
+      src.sh1g[i3+1] = hMin + (qsh1[i9+4] / 255) * hScale;
+      src.sh1g[i3+2] = hMin + (qsh1[i9+5] / 255) * hScale;
+      src.sh1b[i3]   = hMin + (qsh1[i9+6] / 255) * hScale;
+      src.sh1b[i3+1] = hMin + (qsh1[i9+7] / 255) * hScale;
+      src.sh1b[i3+2] = hMin + (qsh1[i9+8] / 255) * hScale;
+    }
+
+    // Robust median center & IQR radius for initial orbit camera
+    const med = (a) => { a.sort((x,y)=>x-y); return a[(a.length / 2) | 0] || 0; };
+    const iqr = (a) => (a[(a.length * 0.75) | 0] || 1) - (a[(a.length * 0.25) | 0] || 0);
+    cx = med(xs); cy = med(ys); cz = med(zs);
+    sceneCenter = [cx, cy, cz];
+    sceneRadius = Math.max(Math.hypot(iqr(xs), iqr(ys), iqr(zs)) * 1.2, 1.0);
+
+    N = n;
+    sceneName = name;
+    order = new Uint32Array(n);
+    depths = new Float32Array(n);
+    resetCamera();
+    dropEl.classList.add("hidden");
+  }
+
+  function loadFile(file) {
+    if (!file) return;
+    statsEl.textContent = `Loading ${file.name}...`;
+    file.arrayBuffer().then((buf) => {
+      parseSceneJson(buf, `${file.name} (${(buf.byteLength / 1048576).toFixed(2)} MB)`);
+    }).catch((err) => {
+      statsEl.textContent = `Error: ${err.message}`;
+    });
+  }
+
+  // --- Interaction ---
+  let drag = null;
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("pointerdown", (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey };
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.pan) {
+      const { R } = getCameraMatrices();
+      const s = cam.dist * 0.0015;
+      cam.target[0] -= (R[0] * dx + R[1] * dy) * s;
+      cam.target[1] -= (R[3] * dx + R[4] * dy) * s;
+      cam.target[2] -= (R[6] * dx + R[7] * dy) * s;
+    } else {
+      cam.yaw += dx * 0.006;
+      cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.006));
+    }
+  });
+  canvas.addEventListener("pointerup", () => { drag = null; });
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    cam.dist = Math.max(0.1, cam.dist * Math.exp(e.deltaY * 0.0012));
+  }, { passive: false });
+
+  document.getElementById("openBtn").onclick = () => fileInput.click();
+  document.getElementById("dropOpenBtn").onclick = () => fileInput.click();
+  document.getElementById("resetBtn").onclick = resetCamera;
+  fileInput.onchange = () => loadFile(fileInput.files[0]);
+
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    loadFile(e.dataTransfer.files[0]);
+  });
+
+  // Auto-load ?scene=... query param if provided
+  const qsScene = new URLSearchParams(location.search).get("scene");
+  if (qsScene) {
+    statsEl.textContent = `Fetching ${qsScene}...`;
+    fetch(qsScene).then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.arrayBuffer();
+    }).then((buf) => {
+      parseSceneJson(buf, `${qsScene} (${(buf.byteLength / 1048576).toFixed(2)} MB)`);
+    }).catch((err) => {
+      statsEl.textContent = `Failed to load ${qsScene}: ${err.message}`;
+    });
+  }
+
+  // --- Render loop ---
+  gl.disable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.clearColor(0.04, 0.05, 0.07, 1.0);
+
+  let fpsFrames = 0, fpsLast = performance.now(), fpsText = "0";
+  function frame(now) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      gl.viewport(0, 0, w, h);
+    }
+
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (N > 0) {
+      const { R, t, eye, fwd } = getCameraMatrices();
+      const sortKey = `${fwd[0].toFixed(2)},${fwd[1].toFixed(2)},${fwd[2].toFixed(2)},${eye[0].toFixed(1)},${eye[1].toFixed(1)},${eye[2].toFixed(1)}`;
+      if (sortKey !== lastSortKey) {
+        sortAndUpload(fwd, eye);
+        lastSortKey = sortKey;
+      }
+      const focal = Math.min(w, h) * 0.9;
+      gl.uniformMatrix3fv(loc.viewR, false, R);
+      gl.uniform3fv(loc.viewT, t);
+      gl.uniform3fv(loc.camPos, eye);
+      gl.uniform2f(loc.focal, focal, focal);
+      gl.uniform2f(loc.viewport, w, h);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, N);
+
+      fpsFrames++;
+      if (now - fpsLast >= 500) {
+        fpsText = Math.round((fpsFrames * 1000) / (now - fpsLast)).toString();
+        fpsFrames = 0;
+        fpsLast = now;
+        statsEl.textContent = `${sceneName} | ${N.toLocaleString()} splats | ${fpsText} FPS`;
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
