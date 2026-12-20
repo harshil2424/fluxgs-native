@@ -16,6 +16,7 @@
 
 #include "colmap_reader.hpp"
 #include "exporter.hpp"
+#include "flux_ops.cuh"
 #include "gaussians.cuh"
 #include "rasterizer.cuh"
 
@@ -30,12 +31,19 @@ struct CliOptions {
     int log_every = 250;
     int densify_from = 500;
     int densify_until = 15000;
-    int densify_every = 100;
+    int densify_every = 500;
     int opacity_reset_every = 3000;
     int max_gaussians = 1000000;
     float grad_threshold = 0.0002f;
     float min_opacity = 0.005f;
     float lambda_dssim = 0.2f;
+    // Flux-GS parameters
+    int mc_iter = 3000;
+    int mc_samples = 2048;
+    int flux_views = 6;
+    float loss_thresh = 0.1f;
+    float imp_quantile = 0.6f;
+    float prune_quantile = 0.1f;
     bool white_bg = false;
 };
 
@@ -51,10 +59,16 @@ void print_usage(const char* argv0) {
         "  --log-every <int>            Log interval in iterations (default: 250)\n"
         "  --densify-from <int>         Start densification iter (default: 500)\n"
         "  --densify-until <int>        Stop densification iter (default: 15000)\n"
-        "  --densify-every <int>        Densify interval (default: 100)\n"
+        "  --densify-every <int>        Densify interval (default: 500)\n"
         "  --opacity-reset-every <int>  Opacity reset interval (default: 3000)\n"
         "  --max-gaussians <int>        Max Gaussian primitive cap (default: 1000000)\n"
         "  --grad-thresh <float>        Densify NDC grad threshold (default: 0.0002)\n"
+        "  --mc-iter <int>              Flux-GS SH3->SH1 aggregation iter, 0=off (default: 3000)\n"
+        "  --mc-samples <int>           Monte Carlo spherical samples (default: 2048)\n"
+        "  --flux-views <int>           Stratified views for Flux-GS scoring, 0=vanilla (default: 6)\n"
+        "  --loss-thresh <float>        Normalized pixel error threshold (default: 0.1)\n"
+        "  --imp-quantile <float>       Densify importance quantile (default: 0.6)\n"
+        "  --prune-quantile <float>     Pruning error quantile (default: 0.1)\n"
         "  --white-bg                   Use white background instead of black\n"
         "  --help                       Show this message\n",
         argv0
@@ -95,6 +109,18 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.max_gaussians = std::max(1000, std::atoi(need_val("--max-gaussians")));
         } else if (arg == "--grad-thresh") {
             opts.grad_threshold = std::strtof(need_val("--grad-thresh"), nullptr);
+        } else if (arg == "--mc-iter") {
+            opts.mc_iter = std::atoi(need_val("--mc-iter"));
+        } else if (arg == "--mc-samples") {
+            opts.mc_samples = std::max(64, std::atoi(need_val("--mc-samples")));
+        } else if (arg == "--flux-views") {
+            opts.flux_views = std::max(0, std::atoi(need_val("--flux-views")));
+        } else if (arg == "--loss-thresh") {
+            opts.loss_thresh = std::strtof(need_val("--loss-thresh"), nullptr);
+        } else if (arg == "--imp-quantile") {
+            opts.imp_quantile = std::strtof(need_val("--imp-quantile"), nullptr);
+        } else if (arg == "--prune-quantile") {
+            opts.prune_quantile = std::strtof(need_val("--prune-quantile"), nullptr);
         } else if (arg == "--white-bg") {
             opts.white_bg = true;
         } else if (arg == "--help" || arg == "-h") {
@@ -217,6 +243,7 @@ int main(int argc, char** argv) {
         hp.max_gaussians = static_cast<size_t>(opts.max_gaussians);
 
         fluxgs::Rasterizer rasterizer;
+        fluxgs::DeviceBuffer<float> flux_importance;
         std::mt19937 rng(opts.seed);
         std::vector<size_t> order(views.size());
         std::iota(order.begin(), order.end(), 0);
@@ -235,8 +262,9 @@ int main(int argc, char** argv) {
             }
             const LoadedView& view = views[order[cursor++]];
 
-            // Progressive SH degree ramp: +1 every 1,000 iterations up to max_sh_degree.
-            if (iter % 1000 == 0 && model.active_sh_degree < model.max_sh_degree) {
+            // Progressive SH degree ramp: reach SH3 well before Flux-GS step-3000 MC aggregation.
+            const int sh_ramp_step = (opts.mc_iter > 0) ? std::max(250, opts.mc_iter / 4) : 1000;
+            if (iter % sh_ramp_step == 0 && model.active_sh_degree < model.max_sh_degree) {
                 ++model.active_sh_degree;
             }
 
@@ -254,12 +282,38 @@ int main(int argc, char** argv) {
                 ema_psnr = 0.9 * ema_psnr + 0.1 * m.psnr;
             }
 
-            // Densification & pruning (standard 3DGS baseline in Phase 1).
+            // Densification & pruning (Flux-GS 6-view alpha-guided, or vanilla fallback).
             if (iter < opts.densify_until && iter > opts.densify_from && iter % opts.densify_every == 0) {
-                const auto rep = rasterizer.densify_and_prune(
-                    model, hp, did_opacity_reset, opts.seed + static_cast<uint32_t>(iter)
-                );
-                if (iter % opts.log_every == 0) {
+                if (opts.flux_views > 0) {
+                    const auto cam_ids = fluxgs::select_stratified_cameras(
+                        scene.images, opts.flux_views, 12, 6, opts.seed + static_cast<uint32_t>(iter)
+                    );
+                    if (flux_importance.size() < model.capacity) {
+                        flux_importance.allocate(model.capacity);
+                    }
+                    flux_importance.zero();
+                    model.reset_flux_view_errors();
+                    for (size_t cid : cam_ids) {
+                        rasterizer.score_view_alpha_error(
+                            model, views[cid].cam, views[cid].image.pixels.data(),
+                            opts.loss_thresh, flux_importance, model.flux_view_err_accum
+                        );
+                    }
+                    const auto rep = fluxgs::flux_densify_and_prune(
+                        model, flux_importance, model.flux_view_err_accum,
+                        hp, opts.imp_quantile, opts.prune_quantile,
+                        did_opacity_reset, cam_ids.size(),
+                        opts.seed + static_cast<uint32_t>(iter)
+                    );
+                    std::printf(
+                        "  [flux-densify @ %d] %zuv imp_q=%.4f prune_q=%.4f | +%zu cloned, %zu split, -%zu pruned (flux=%zu) -> %zu Gaussians\n",
+                        iter, rep.views_scored, rep.importance_thresh, rep.prune_thresh,
+                        rep.cloned, rep.split, rep.pruned, rep.pruned_by_flux, model.count
+                    );
+                } else {
+                    const auto rep = rasterizer.densify_and_prune(
+                        model, hp, did_opacity_reset, opts.seed + static_cast<uint32_t>(iter)
+                    );
                     std::printf(
                         "  [densify @ %d] +%zu cloned, %zu split, -%zu pruned -> %zu Gaussians\n",
                         iter, rep.cloned, rep.split, rep.pruned, model.count
@@ -267,11 +321,54 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Opacity reset (skip if it lands on the very last iteration).
-            if (opts.opacity_reset_every > 0 && iter < opts.iters && iter % opts.opacity_reset_every == 0) {
+            // Flux-GS late-stage compact pruning (> 15,000 iters, every 3,000 iters).
+            if (opts.flux_views > 0 && iter > 15000 && iter < opts.iters && iter % 3000 == 0) {
+                const auto cam_ids = fluxgs::select_stratified_cameras(
+                    scene.images, opts.flux_views, 12, 6, opts.seed + static_cast<uint32_t>(iter)
+                );
+                if (flux_importance.size() < model.capacity) {
+                    flux_importance.allocate(model.capacity);
+                }
+                flux_importance.zero();
+                model.reset_flux_view_errors();
+                for (size_t cid : cam_ids) {
+                    rasterizer.score_view_alpha_error(
+                        model, views[cid].cam, views[cid].image.pixels.data(),
+                        opts.loss_thresh, flux_importance, model.flux_view_err_accum
+                    );
+                }
+                const size_t pruned = fluxgs::flux_final_prune(
+                    model, model.flux_view_err_accum, 0.1f, opts.prune_quantile
+                );
+                std::printf(
+                    "  [flux-prune @ %d] -%zu low-opacity/low-error Gaussians -> %zu Gaussians\n",
+                    iter, pruned, model.count
+                );
+            }
+
+            // Opacity reset (Flux-GS stops resetting opacity once SH3->SH1 aggregation fires).
+            const bool allow_reset = (opts.mc_iter <= 0) || (iter < opts.mc_iter);
+            if (opts.opacity_reset_every > 0 && allow_reset && iter < opts.iters && iter % opts.opacity_reset_every == 0) {
                 rasterizer.reset_opacity(model, 0.01f);
                 did_opacity_reset = true;
                 std::printf("  [opacity reset @ %d] capped opacity to 0.01\n", iter);
+            }
+
+            // Flux-GS Step-3000 Monte Carlo SH3 -> SH1 Energy Aggregation & SH2/SH3 cudaFree().
+            if (opts.mc_iter > 0 && iter == opts.mc_iter && model.has_sh_l23) {
+                const auto mc = fluxgs::flux_aggregate_sh3_to_sh1_mc(
+                    model, opts.mc_samples, 0.5f, 1.0f, opts.seed + 1000u
+                );
+                const double freed_mb = static_cast<double>(mc.bytes_freed_model) / (1024.0 * 1024.0);
+                std::printf(
+                    "  [flux-mc @ %d] SH3->SH1 (K=%d) | mean_res=%.5f max_res=%.5f | freed_sh23=%.2f MB | VRAM %.1f MB -> %.1f MB (delta %.1f MB) | model=%.1f MB\n",
+                    iter, mc.num_samples,
+                    mc.mean_residual_energy, mc.max_residual_energy,
+                    freed_mb,
+                    mc.vram_before_mb, mc.vram_after_mb, mc.vram_after_mb - mc.vram_before_mb,
+                    static_cast<double>(model.total_bytes()) / (1024.0 * 1024.0)
+                );
+                std::fflush(stdout);
             }
 
             if (iter == 1 || iter % opts.log_every == 0 || iter == opts.iters) {

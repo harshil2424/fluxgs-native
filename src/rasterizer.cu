@@ -28,17 +28,11 @@ constexpr float kC3_4 = -0.4570457994644658f;
 constexpr float kC3_5 = 1.445305721320277f;
 constexpr float kC3_6 = -0.5900435899266435f;
 
-constexpr float kBlockSize = 256.0f;
 constexpr int kThreads = 256;
 constexpr int kSSIMRadius = 5; // 11x11 Gaussian window
 
 __device__ __forceinline__ float sigmoidf(float x) {
     return 1.0f / (1.0f + expf(-x));
-}
-
-__device__ __forceinline__ float logitf_clamped(float p) {
-    p = fminf(fmaxf(p, 1e-5f), 1.0f - 1e-5f);
-    return logf(p / (1.0f - p));
 }
 
 // Converts unit quaternion (w, x, y, z) to row-major 3x3 rotation matrix.
@@ -470,7 +464,6 @@ __global__ void render_forward_kernel(
     const uint32_t rounds = (range.y > range.x) ? ((range.y - range.x + kThreads - 1) / kThreads) : 0;
     uint32_t to_do = range.y - range.x;
 
-    __shared__ uint32_t s_id[kThreads];
     __shared__ float3 s_xy_op[kThreads];
     __shared__ float3 s_conic[kThreads];
     __shared__ float3 s_rgb[kThreads];
@@ -488,7 +481,6 @@ __global__ void render_forward_kernel(
         const uint32_t progress = r * kThreads + tid;
         if (range.x + progress < range.y) {
             const uint32_t gid = vals_sorted[range.x + progress];
-            s_id[tid] = gid;
             s_xy_op[tid] = make_float3(proj_x[gid], proj_y[gid], opac_act[gid]);
             s_conic[tid] = make_float3(conic_x[gid], conic_y[gid], conic_z[gid]);
             s_rgb[tid] = make_float3(rgb_r[gid], rgb_g[gid], rgb_b[gid]);
@@ -1717,6 +1709,247 @@ Rasterizer::DensifyReport Rasterizer::densify_and_prune(
     model = std::move(next);
     model.reset_densify_stats();
     return rep;
+}
+
+__global__ void pixel_l1_error_kernel(
+    int num_pixels,
+    const float* __restrict__ pred_chw,
+    const float* __restrict__ target_chw,
+    float* __restrict__ err_map
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_pixels) return;
+    const float dr = fabsf(pred_chw[idx] - target_chw[idx]);
+    const float dg = fabsf(pred_chw[num_pixels + idx] - target_chw[num_pixels + idx]);
+    const float db = fabsf(pred_chw[2 * num_pixels + idx] - target_chw[2 * num_pixels + idx]);
+    err_map[idx] = (dr + dg + db) * (1.0f / 3.0f);
+}
+
+__global__ void accumulate_alpha_error_kernel(
+    int width,
+    int height,
+    int grid_x,
+    float err_min,
+    float inv_err_range,
+    float loss_thresh,
+    float view_weight,
+    const uint2* __restrict__ tile_ranges,
+    const uint32_t* __restrict__ vals_sorted,
+    const float* __restrict__ proj_x,
+    const float* __restrict__ proj_y,
+    const float* __restrict__ conic_x,
+    const float* __restrict__ conic_y,
+    const float* __restrict__ conic_z,
+    const float* __restrict__ opac_act,
+    const float* __restrict__ err_map,
+    float* __restrict__ out_importance,
+    float* __restrict__ out_err
+) {
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * kTileX + tx;
+    const int px = blockIdx.x * kTileX + tx;
+    const int py = blockIdx.y * kTileY + ty;
+    const bool inside = (px < width && py < height);
+
+    const float fx = static_cast<float>(px);
+    const float fy = static_cast<float>(py);
+    const float err_norm = inside
+        ? fminf(fmaxf((err_map[py * width + px] - err_min) * inv_err_range, 0.0f), 1.0f)
+        : 0.0f;
+    const bool is_high_err = inside && (err_norm > loss_thresh);
+
+    const uint2 range = tile_ranges[blockIdx.y * grid_x + blockIdx.x];
+    const uint32_t rounds = (range.y > range.x) ? ((range.y - range.x + kThreads - 1) / kThreads) : 0;
+    uint32_t to_do = range.y - range.x;
+
+    __shared__ uint32_t s_id[kThreads];
+    __shared__ float3 s_xy_op[kThreads];
+    __shared__ float3 s_conic[kThreads];
+
+    float T = 1.0f;
+    bool done = !inside;
+
+    for (uint32_t r = 0; r < rounds; ++r, to_do -= kThreads) {
+        const uint32_t num_done = __syncthreads_count(done);
+        if (num_done == kThreads) break;
+
+        const uint32_t progress = r * kThreads + tid;
+        if (range.x + progress < range.y) {
+            const uint32_t gid = vals_sorted[range.x + progress];
+            s_id[tid] = gid;
+            s_xy_op[tid] = make_float3(proj_x[gid], proj_y[gid], opac_act[gid]);
+            s_conic[tid] = make_float3(conic_x[gid], conic_y[gid], conic_z[gid]);
+        }
+        __syncthreads();
+
+        const uint32_t batch_end = min(static_cast<uint32_t>(kThreads), to_do);
+        if (!done) {
+            for (uint32_t j = 0; j < batch_end; ++j) {
+                const float3 xy_op = s_xy_op[j];
+                const float3 con = s_conic[j];
+                const float dx = xy_op.x - fx;
+                const float dy = xy_op.y - fy;
+                const float power = -0.5f * (con.x * dx * dx + con.z * dy * dy) - con.y * dx * dy;
+                if (power > 0.0f) continue;
+
+                const float alpha = fminf(0.99f, xy_op.z * expf(power));
+                if (alpha < (1.0f / 255.0f)) continue;
+
+                const float test_T = T * (1.0f - alpha);
+                if (test_T < 0.0001f) {
+                    done = true;
+                    break;
+                }
+
+                const float w = alpha * T;
+                const uint32_t gid = s_id[j];
+                atomicAdd(&out_err[gid], w * view_weight * err_norm);
+                if (is_high_err) {
+                    atomicAdd(&out_importance[gid], w);
+                }
+                T = test_T;
+            }
+        }
+    }
+}
+
+void Rasterizer::score_view_alpha_error(
+    GaussianModel& model,
+    const CameraView& cam,
+    const uint8_t* gt_rgb_u8,
+    float loss_thresh,
+    DeviceBuffer<float>& out_importance,
+    DeviceBuffer<float>& out_err
+) {
+    const size_t n = model.count;
+    if (n == 0) return;
+
+    ensure_geometry_buffers(model.capacity);
+    ensure_image_buffers(cam.width, cam.height);
+
+    const int npix = cam.width * cam.height;
+    const int grid_x = (cam.width + kTileX - 1) / kTileX;
+    const int grid_y = (cam.height + kTileY - 1) / kTileY;
+    const size_t num_tiles = static_cast<size_t>(grid_x) * static_cast<size_t>(grid_y);
+
+    gt_u8_dev_.upload(gt_rgb_u8, static_cast<size_t>(npix) * 3);
+    unpack_gt_rgb_kernel<<<(npix + kThreads - 1) / kThreads, kThreads>>>(
+        gt_u8_dev_.data(), gt_rgb_.data(), npix
+    );
+    CUDA_CHECK_LAST();
+
+    tile_ranges_.zero();
+    GaussianDeviceView view = model.view();
+    const uint32_t blocks_g = static_cast<uint32_t>((n + kThreads - 1) / kThreads);
+
+    preprocess_forward_kernel<<<blocks_g, kThreads>>>(
+        view, cam, grid_x, grid_y,
+        proj_x_.data(), proj_y_.data(), depths_.data(),
+        conic_x_.data(), conic_y_.data(), conic_z_.data(),
+        rgb_r_.data(), rgb_g_.data(), rgb_b_.data(),
+        clamped_r_.data(), clamped_g_.data(), clamped_b_.data(),
+        opac_act_.data(), radii_.data(), tiles_touched_.data()
+    );
+    CUDA_CHECK_LAST();
+
+    size_t scan_bytes = 0;
+    CUDA_CHECK(cub::DeviceScan::InclusiveSum(
+        nullptr, scan_bytes, tiles_touched_.data(), point_offsets_.data(), n
+    ));
+    if (scan_temp_.size() < scan_bytes) {
+        scan_temp_.allocate(std::max<size_t>(scan_bytes, 4096));
+    }
+    CUDA_CHECK(cub::DeviceScan::InclusiveSum(
+        scan_temp_.data(), scan_bytes, tiles_touched_.data(), point_offsets_.data(), n
+    ));
+
+    uint32_t num_rendered = 0;
+    CUDA_CHECK(cudaMemcpy(&num_rendered, point_offsets_.data() + (n - 1), sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    if (num_rendered == 0) return;
+
+    ensure_sort_buffers(num_rendered);
+    duplicate_with_keys_kernel<<<blocks_g, kThreads>>>(
+        n, grid_x, grid_y,
+        proj_x_.data(), proj_y_.data(), depths_.data(),
+        radii_.data(), point_offsets_.data(),
+        keys_unsorted_.data(), vals_unsorted_.data()
+    );
+    CUDA_CHECK_LAST();
+
+    int tile_bits = 1;
+    while ((1u << tile_bits) < static_cast<uint32_t>(num_tiles) && tile_bits < 32) {
+        ++tile_bits;
+    }
+    const int end_bit = 32 + tile_bits;
+
+    size_t sort_bytes = 0;
+    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
+        nullptr, sort_bytes,
+        keys_unsorted_.data(), keys_sorted_.data(),
+        vals_unsorted_.data(), vals_sorted_.data(),
+        num_rendered, 0, end_bit
+    ));
+    if (sort_temp_.size() < sort_bytes) {
+        sort_temp_.allocate(std::max<size_t>(sort_bytes, 4096));
+    }
+    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
+        sort_temp_.data(), sort_bytes,
+        keys_unsorted_.data(), keys_sorted_.data(),
+        vals_unsorted_.data(), vals_sorted_.data(),
+        num_rendered, 0, end_bit
+    ));
+
+    identify_tile_ranges_kernel<<<(num_rendered + kThreads - 1) / kThreads, kThreads>>>(
+        num_rendered, keys_sorted_.data(), tile_ranges_.data()
+    );
+    CUDA_CHECK_LAST();
+
+    const dim3 block_tile(kTileX, kTileY);
+    const dim3 grid_tile(grid_x, grid_y);
+    render_forward_kernel<<<grid_tile, block_tile>>>(
+        cam.width, cam.height, grid_x,
+        cam.bg[0], cam.bg[1], cam.bg[2],
+        tile_ranges_.data(), vals_sorted_.data(),
+        proj_x_.data(), proj_y_.data(),
+        conic_x_.data(), conic_y_.data(), conic_z_.data(),
+        opac_act_.data(),
+        rgb_r_.data(), rgb_g_.data(), rgb_b_.data(),
+        render_rgb_.data(), final_T_.data(), n_contrib_.data()
+    );
+    CUDA_CHECK_LAST();
+
+    // Reuse ssim_dL_dmu_ (already >= npix * 3 floats) as per-pixel L1 error map.
+    float* d_err_map = ssim_dL_dmu_.data();
+    pixel_l1_error_kernel<<<(npix + kThreads - 1) / kThreads, kThreads>>>(
+        npix, render_rgb_.data(), gt_rgb_.data(), d_err_map
+    );
+    CUDA_CHECK_LAST();
+
+    // Compute min, max, and mean error on host (fast for ~1M pixels) for view normalization.
+    std::vector<float> h_err(static_cast<size_t>(npix));
+    CUDA_CHECK(cudaMemcpy(h_err.data(), d_err_map, static_cast<size_t>(npix) * sizeof(float), cudaMemcpyDeviceToHost));
+    float err_min = h_err[0], err_max = h_err[0];
+    double err_sum = 0.0;
+    for (int i = 0; i < npix; ++i) {
+        const float e = h_err[i];
+        if (e < err_min) err_min = e;
+        if (e > err_max) err_max = e;
+        err_sum += static_cast<double>(e);
+    }
+    const float inv_range = 1.0f / std::max(err_max - err_min, 1e-6f);
+    const float view_weight = std::max(static_cast<float>(err_sum / static_cast<double>(npix)), 1e-5f);
+
+    accumulate_alpha_error_kernel<<<grid_tile, block_tile>>>(
+        cam.width, cam.height, grid_x,
+        err_min, inv_range, loss_thresh, view_weight,
+        tile_ranges_.data(), vals_sorted_.data(),
+        proj_x_.data(), proj_y_.data(),
+        conic_x_.data(), conic_y_.data(), conic_z_.data(),
+        opac_act_.data(), d_err_map,
+        out_importance.data(), out_err.data()
+    );
+    CUDA_CHECK_LAST();
 }
 
 void Rasterizer::release_scratch() {

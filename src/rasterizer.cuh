@@ -111,6 +111,18 @@ public:
     // Caps opacity of all Gaussians to at most max_opacity (in [0, 1]) and resets opacity Adam state.
     void reset_opacity(GaussianModel& model, float max_opacity = 0.01f);
 
+    // Runs forward-only render for a view and accumulates per-Gaussian alpha-weighted
+    // normalized L1 error (`out_err`) and high-error importance (`out_importance`).
+    // Used by Flux-GS 6-view alpha-guided densification & pruning.
+    void score_view_alpha_error(
+        GaussianModel& model,
+        const CameraView& cam,
+        const uint8_t* gt_rgb_u8,
+        float loss_thresh,
+        DeviceBuffer<float>& out_importance,
+        DeviceBuffer<float>& out_err
+    );
+
     // Frees internal scratch buffers.
     void release_scratch();
 
