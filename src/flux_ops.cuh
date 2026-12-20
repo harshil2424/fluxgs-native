@@ -59,7 +59,22 @@ struct FluxDensifyReport {
     float importance_thresh = 0.0f;
     float prune_thresh = 0.0f;
     size_t views_scored = 0;
+    size_t compact_extra_bytes = 0;
+    size_t compact_vs_clone_bytes = 0;
 };
+
+// Per-array compaction helper shared by Flux-GS and vanilla densification/pruning.
+// Eliminates the 2.25x full-model VRAM spike by compacting one SoA array at a time
+// (reusing existing capacity when new_count <= model.capacity).
+// Returns peak extra bytes temporarily allocated.
+size_t compact_model_per_array(
+    GaussianModel& model,
+    const std::vector<uint32_t>& keep_idx,
+    const std::vector<uint32_t>& clone_idx,
+    const std::vector<uint32_t>& split_idx,
+    uint32_t seed,
+    size_t* out_vs_clone_bytes = nullptr
+);
 
 // Flux-GS 6-view alpha-guided densification & pruning:
 // - Uses `flux_importance` (alpha-weighted high-error score across 6 views) + CUB quantile

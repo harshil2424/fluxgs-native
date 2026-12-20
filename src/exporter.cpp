@@ -275,11 +275,15 @@ size_t export_scene_json(
         model.sh_l1.download(sh_l1_slots[s].data(), n, s * cap);
     }
 
-    // Compute quantization ranges (exact min/max for positions; 0.1%-99.9% percentile
-    // clamping for log-scale and SH1 so single outliers don't waste dynamic range).
-    const QuantRange rx_q = compute_minmax_range(px.data(), n);
-    const QuantRange ry_q = compute_minmax_range(py.data(), n);
-    const QuantRange rz_q = compute_minmax_range(pz.data(), n);
+    // Raw global xyz bounds (for q1 vs q2 quantization precision comparison logging).
+    const QuantRange rx_raw = compute_minmax_range(px.data(), n);
+    const QuantRange ry_raw = compute_minmax_range(py.data(), n);
+    const QuantRange rz_raw = compute_minmax_range(pz.data(), n);
+
+    // Outlier-clamped (0.1%-99.9%) bounds for clean Morton Z-order spatial sorting.
+    const QuantRange rx_q = compute_percentile_range(px, 0.001f, 0.999f);
+    const QuantRange ry_q = compute_percentile_range(py, 0.001f, 0.999f);
+    const QuantRange rz_q = compute_percentile_range(pz, 0.001f, 0.999f);
 
     std::vector<float> all_scales;
     all_scales.reserve(n * 3);
@@ -297,7 +301,7 @@ size_t export_scene_json(
     }
     const QuantRange sh1_q = compute_percentile_range(std::move(all_sh1), 0.001f, 0.999f);
 
-    // Morton 3D Z-order sort on 16-bit quantized positions for spatial cache locality.
+    // Morton 3D Z-order sort on outlier-clamped 16-bit positions for tight chunk locality.
     const float inv_rx = 1.0f / rx_q.scale;
     const float inv_ry = 1.0f / ry_q.scale;
     const float inv_rz = 1.0f / rz_q.scale;
@@ -317,7 +321,14 @@ size_t export_scene_json(
         return morton[a] < morton[b];
     });
 
-    // Quantized interleaved buffers (26 bytes / Gaussian total).
+    // Tiled block-local xyz quantization: group Morton-sorted splats into chunks of 4096.
+    constexpr size_t kChunkSize = 4096;
+    const size_t num_chunks = (n + kChunkSize - 1) / kChunkSize;
+    std::vector<float> chunk_bounds(num_chunks * 6, 0.0f); // [min_x, min_y, min_z, scale_x, scale_y, scale_z]
+    std::vector<float> chunk_max_steps;
+    chunk_max_steps.reserve(num_chunks);
+
+    // Quantized interleaved buffers (26 bytes / Gaussian + 24 bytes / chunk).
     std::vector<uint16_t> q_xyz(n * 3);
     std::vector<uint8_t> q_scale(n * 3);
     std::vector<uint8_t> q_rot(n * 4);
@@ -325,48 +336,92 @@ size_t export_scene_json(
     std::vector<uint8_t> q_dc(n * 3);
     std::vector<uint8_t> q_sh1(n * kSH_L1_FLOATS);
 
-    for (size_t dst = 0; dst < n; ++dst) {
-        const size_t i = order[dst];
+    for (size_t c = 0; c < num_chunks; ++c) {
+        const size_t c_start = c * kChunkSize;
+        const size_t c_end = std::min(n, c_start + kChunkSize);
 
-        q_xyz[dst * 3 + 0] = quantize_u16(px[i], rx_q.vmin, inv_rx);
-        q_xyz[dst * 3 + 1] = quantize_u16(py[i], ry_q.vmin, inv_ry);
-        q_xyz[dst * 3 + 2] = quantize_u16(pz[i], rz_q.vmin, inv_rz);
-
-        q_scale[dst * 3 + 0] = quantize_u8(std::clamp(sx[i], -12.0f, 6.0f), s_q.vmin, inv_s);
-        q_scale[dst * 3 + 1] = quantize_u8(std::clamp(sy[i], -12.0f, 6.0f), s_q.vmin, inv_s);
-        q_scale[dst * 3 + 2] = quantize_u8(std::clamp(sz[i], -12.0f, 6.0f), s_q.vmin, inv_s);
-
-        // Normalize quaternion (w, x, y, z) and pack to uint8 matching WebGL splat convention.
-        const float qlen = std::sqrt(std::max(
-            rw[i] * rw[i] + rx[i] * rx[i] + ry[i] * ry[i] + rz[i] * rz[i], 1e-12f
-        ));
-        const float inv_q = 1.0f / qlen;
-        q_rot[dst * 4 + 0] = static_cast<uint8_t>(std::clamp(std::lround((rw[i] * inv_q * 0.5f + 0.5f) * 255.0f), 0l, 255l));
-        q_rot[dst * 4 + 1] = static_cast<uint8_t>(std::clamp(std::lround((rx[i] * inv_q * 0.5f + 0.5f) * 255.0f), 0l, 255l));
-        q_rot[dst * 4 + 2] = static_cast<uint8_t>(std::clamp(std::lround((ry[i] * inv_q * 0.5f + 0.5f) * 255.0f), 0l, 255l));
-        q_rot[dst * 4 + 3] = static_cast<uint8_t>(std::clamp(std::lround((rz[i] * inv_q * 0.5f + 0.5f) * 255.0f), 0l, 255l));
-
-        const float op_act = 1.0f / (1.0f + std::exp(-std::clamp(op[i], -16.0f, 16.0f)));
-        q_opacity[dst] = static_cast<uint8_t>(std::clamp(std::lround(op_act * 255.0f), 0l, 255l));
-
-        q_dc[dst * 3 + 0] = static_cast<uint8_t>(std::clamp(std::lround((dc_r[i] * kSH_C0 + 0.5f) * 255.0f), 0l, 255l));
-        q_dc[dst * 3 + 1] = static_cast<uint8_t>(std::clamp(std::lround((dc_g[i] * kSH_C0 + 0.5f) * 255.0f), 0l, 255l));
-        q_dc[dst * 3 + 2] = static_cast<uint8_t>(std::clamp(std::lround((dc_b[i] * kSH_C0 + 0.5f) * 255.0f), 0l, 255l));
-
-        // Channel-major SH1 per Gaussian: R(3), G(3), B(3).
-        for (size_t s = 0; s < kSH_L1_FLOATS; ++s) {
-            q_sh1[dst * kSH_L1_FLOATS + s] = quantize_u8(sh_l1_slots[s][i], sh1_q.vmin, inv_sh1);
+        float mn_x = std::numeric_limits<float>::max(), mx_x = std::numeric_limits<float>::lowest();
+        float mn_y = std::numeric_limits<float>::max(), mx_y = std::numeric_limits<float>::lowest();
+        float mn_z = std::numeric_limits<float>::max(), mx_z = std::numeric_limits<float>::lowest();
+        for (size_t dst = c_start; dst < c_end; ++dst) {
+            const size_t i = order[dst];
+            const float vx = std::isfinite(px[i]) ? px[i] : 0.0f;
+            const float vy = std::isfinite(py[i]) ? py[i] : 0.0f;
+            const float vz = std::isfinite(pz[i]) ? pz[i] : 0.0f;
+            if (vx < mn_x) mn_x = vx;
+            if (vx > mx_x) mx_x = vx;
+            if (vy < mn_y) mn_y = vy;
+            if (vy > mx_y) mx_y = vy;
+            if (vz < mn_z) mn_z = vz;
+            if (vz > mx_z) mx_z = vz;
         }
+        const float sc_x = std::max(mx_x - mn_x, 1e-6f);
+        const float sc_y = std::max(mx_y - mn_y, 1e-6f);
+        const float sc_z = std::max(mx_z - mn_z, 1e-6f);
+
+        chunk_bounds[c * 6 + 0] = mn_x;
+        chunk_bounds[c * 6 + 1] = mn_y;
+        chunk_bounds[c * 6 + 2] = mn_z;
+        chunk_bounds[c * 6 + 3] = sc_x;
+        chunk_bounds[c * 6 + 4] = sc_y;
+        chunk_bounds[c * 6 + 5] = sc_z;
+        chunk_max_steps.push_back(std::max({sc_x, sc_y, sc_z}) / 65535.0f);
+
+        const float inv_cx = 1.0f / sc_x;
+        const float inv_cy = 1.0f / sc_y;
+        const float inv_cz = 1.0f / sc_z;
+
+        for (size_t dst = c_start; dst < c_end; ++dst) {
+            const size_t i = order[dst];
+
+            q_xyz[dst * 3 + 0] = quantize_u16(px[i], mn_x, inv_cx);
+            q_xyz[dst * 3 + 1] = quantize_u16(py[i], mn_y, inv_cy);
+            q_xyz[dst * 3 + 2] = quantize_u16(pz[i], mn_z, inv_cz);
+
+            q_scale[dst * 3 + 0] = quantize_u8(std::clamp(sx[i], -12.0f, 6.0f), s_q.vmin, inv_s);
+            q_scale[dst * 3 + 1] = quantize_u8(std::clamp(sy[i], -12.0f, 6.0f), s_q.vmin, inv_s);
+            q_scale[dst * 3 + 2] = quantize_u8(std::clamp(sz[i], -12.0f, 6.0f), s_q.vmin, inv_s);
+
+            const float qlen = std::sqrt(std::max(
+                rw[i] * rw[i] + rx[i] * rx[i] + ry[i] * ry[i] + rz[i] * rz[i], 1e-12f
+            ));
+            const float inv_q = 1.0f / qlen;
+            q_rot[dst * 4 + 0] = static_cast<uint8_t>(std::clamp(std::lround((rw[i] * inv_q * 0.5f + 0.5f) * 255.0f), 0l, 255l));
+            q_rot[dst * 4 + 1] = static_cast<uint8_t>(std::clamp(std::lround((rx[i] * inv_q * 0.5f + 0.5f) * 255.0f), 0l, 255l));
+            q_rot[dst * 4 + 2] = static_cast<uint8_t>(std::clamp(std::lround((ry[i] * inv_q * 0.5f + 0.5f) * 255.0f), 0l, 255l));
+            q_rot[dst * 4 + 3] = static_cast<uint8_t>(std::clamp(std::lround((rz[i] * inv_q * 0.5f + 0.5f) * 255.0f), 0l, 255l));
+
+            const float op_act = 1.0f / (1.0f + std::exp(-std::clamp(op[i], -16.0f, 16.0f)));
+            q_opacity[dst] = static_cast<uint8_t>(std::clamp(std::lround(op_act * 255.0f), 0l, 255l));
+
+            q_dc[dst * 3 + 0] = static_cast<uint8_t>(std::clamp(std::lround((dc_r[i] * kSH_C0 + 0.5f) * 255.0f), 0l, 255l));
+            q_dc[dst * 3 + 1] = static_cast<uint8_t>(std::clamp(std::lround((dc_g[i] * kSH_C0 + 0.5f) * 255.0f), 0l, 255l));
+            q_dc[dst * 3 + 2] = static_cast<uint8_t>(std::clamp(std::lround((dc_b[i] * kSH_C0 + 0.5f) * 255.0f), 0l, 255l));
+
+            for (size_t s = 0; s < kSH_L1_FLOATS; ++s) {
+                q_sh1[dst * kSH_L1_FLOATS + s] = quantize_u8(sh_l1_slots[s][i], sh1_q.vmin, inv_sh1);
+            }
+        }
+    }
+
+    // Precision stats (global q1 step vs median chunk-local q2 step).
+    const float q1_step_mm = (std::max({rx_raw.scale, ry_raw.scale, rz_raw.scale}) / 65535.0f) * 1000.0f;
+    float q2_med_step_mm = q1_step_mm;
+    if (!chunk_max_steps.empty()) {
+        std::nth_element(chunk_max_steps.begin(), chunk_max_steps.begin() + static_cast<ptrdiff_t>(chunk_max_steps.size() / 2), chunk_max_steps.end());
+        q2_med_step_mm = chunk_max_steps[chunk_max_steps.size() / 2] * 1000.0f;
     }
 
     // Pack into Flux-GS WebGL binary-headered container:
     //   [uint32_le json_len][UTF-8 JSON][4-byte-aligned raw binary blobs]
     BlobPacker packer;
     nlohmann::json meta;
-    meta["format"] = "fluxgs-native-q1";
-    meta["version"] = 1;
-    meta["compression"] = "morton-minmax-q1";
+    meta["format"] = "fluxgs-native-q2";
+    meta["version"] = 2;
+    meta["compression"] = "morton-tiled-q2";
     meta["num_gaussians"] = n;
+    meta["chunk_size"] = kChunkSize;
+    meta["num_chunks"] = num_chunks;
     meta["sh_degree"] = 1;
     meta["sh_c0"] = kSH_C0;
     meta["mlp_baked"] = mlp_baked;
@@ -376,6 +431,11 @@ size_t export_scene_json(
             {"min", {rx_q.vmin, ry_q.vmin, rz_q.vmin}},
             {"max", {rx_q.vmax, ry_q.vmax, rz_q.vmax}},
             {"scale", {rx_q.scale, ry_q.scale, rz_q.scale}}
+        }},
+        {"xyz_raw", {
+            {"min", {rx_raw.vmin, ry_raw.vmin, rz_raw.vmin}},
+            {"max", {rx_raw.vmax, ry_raw.vmax, rz_raw.vmax}},
+            {"scale", {rx_raw.scale, ry_raw.scale, rz_raw.scale}}
         }},
         {"scale_log", {
             {"min", s_q.vmin},
@@ -389,12 +449,13 @@ size_t export_scene_json(
         }}
     };
 
-    meta["xyz"]      = packer.add_ndarray(q_xyz.data(),     q_xyz.size() * sizeof(uint16_t), "uint16", {n, 3});
-    meta["scale"]    = packer.add_ndarray(q_scale.data(),   q_scale.size(),                  "uint8",  {n, 3});
-    meta["rotation"] = packer.add_ndarray(q_rot.data(),     q_rot.size(),                    "uint8",  {n, 4});
-    meta["opacity"]  = packer.add_ndarray(q_opacity.data(), q_opacity.size(),                "uint8",  {n, 1});
-    meta["sh_dc"]    = packer.add_ndarray(q_dc.data(),      q_dc.size(),                     "uint8",  {n, 3});
-    meta["sh_l1"]    = packer.add_ndarray(q_sh1.data(),     q_sh1.size(),                    "uint8",  {n, kSH_L1_FLOATS});
+    meta["chunk_bounds"] = packer.add_ndarray(chunk_bounds.data(), chunk_bounds.size() * sizeof(float), "float32", {num_chunks, 6});
+    meta["xyz"]          = packer.add_ndarray(q_xyz.data(),        q_xyz.size() * sizeof(uint16_t),    "uint16",  {n, 3});
+    meta["scale"]        = packer.add_ndarray(q_scale.data(),      q_scale.size(),                       "uint8",   {n, 3});
+    meta["rotation"]     = packer.add_ndarray(q_rot.data(),        q_rot.size(),                         "uint8",   {n, 4});
+    meta["opacity"]      = packer.add_ndarray(q_opacity.data(),    q_opacity.size(),                     "uint8",   {n, 1});
+    meta["sh_dc"]        = packer.add_ndarray(q_dc.data(),         q_dc.size(),                          "uint8",   {n, 3});
+    meta["sh_l1"]        = packer.add_ndarray(q_sh1.data(),        q_sh1.size(),                         "uint8",   {n, kSH_L1_FLOATS});
 
     const std::string json_str = meta.dump();
     const uint32_t json_len = static_cast<uint32_t>(json_str.size());
@@ -412,13 +473,15 @@ size_t export_scene_json(
 
     const size_t total_bytes = sizeof(uint32_t) + json_str.size() + packer.payload.size();
     std::printf(
-        "[export] Wrote %s (%zu Gaussians, SH1 quantized, mlp_baked=%s, %.2f MB | header=%u B, payload=%zu B)\n",
+        "[export] Wrote %s (q2, %zu Gaussians, %zu chunks, mlp_baked=%s, %.2f MB | xyz_step: raw=%.3fmm -> tiled_med=%.3fmm, %.1fx finer)\n",
         output_path.string().c_str(),
         n,
+        num_chunks,
         mlp_baked ? "true" : "false",
         static_cast<double>(total_bytes) / (1024.0 * 1024.0),
-        json_len,
-        packer.payload.size()
+        q1_step_mm,
+        q2_med_step_mm,
+        q1_step_mm / std::max(q2_med_step_mm, 1e-6f)
     );
     return total_bytes;
 }

@@ -1,4 +1,5 @@
 #include "rasterizer.cuh"
+#include "flux_ops.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -1164,138 +1165,6 @@ __global__ void reset_opacity_kernel(float* __restrict__ opacity, float* __restr
     v[gid] = 0.0f;
 }
 
-__device__ __forceinline__ float rand_uniform(uint32_t& state) {
-    state ^= state << 13;
-    state ^= state >> 17;
-    state ^= state << 5;
-    return (static_cast<float>(state & 0x00FFFFFFu) + 0.5f) / 16777216.0f;
-}
-
-__device__ __forceinline__ float rand_normal(uint32_t& state) {
-    const float u1 = fmaxf(rand_uniform(state), 1e-6f);
-    const float u2 = rand_uniform(state);
-    return sqrtf(-2.0f * logf(u1)) * cosf(6.283185307f * u2);
-}
-
-// Helper for host-driven compaction in densify_and_prune:
-// dst_model has fresh buffers sized to new_cap; gathers kept indices and appends clones/splits.
-__global__ void gather_copy_kernel(
-    GaussianDeviceView src,
-    GaussianDeviceView dst,
-    const uint32_t* __restrict__ keep_idx,
-    size_t num_keep,
-    const uint32_t* __restrict__ clone_src_idx,
-    size_t num_clone,
-    const uint32_t* __restrict__ split_src_idx,
-    size_t num_split,
-    uint32_t seed
-) {
-    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t total_out = num_keep + num_clone + 2 * num_split;
-    if (tid >= total_out) return;
-
-    const auto copy_sh = [&](size_t s_id, size_t d_id) {
-        for (size_t k = 0; k < kSH_L1_FLOATS; ++k) {
-            dst.sh_l1[k * dst.capacity + d_id] = src.sh_l1[k * src.capacity + s_id];
-        }
-        if (src.has_sh_l23 && dst.has_sh_l23 && src.sh_l23 && dst.sh_l23) {
-            for (size_t k = 0; k < kSH_L23_FLOATS; ++k) {
-                dst.sh_l23[k * dst.capacity + d_id] = src.sh_l23[k * src.capacity + s_id];
-            }
-        }
-    };
-
-    if (tid < num_keep) {
-        const size_t s = keep_idx[tid];
-        const size_t d = tid;
-        dst.pos_x[d] = src.pos_x[s]; dst.m_pos_x[d] = src.m_pos_x[s]; dst.v_pos_x[d] = src.v_pos_x[s];
-        dst.pos_y[d] = src.pos_y[s]; dst.m_pos_y[d] = src.m_pos_y[s]; dst.v_pos_y[d] = src.v_pos_y[s];
-        dst.pos_z[d] = src.pos_z[s]; dst.m_pos_z[d] = src.m_pos_z[s]; dst.v_pos_z[d] = src.v_pos_z[s];
-        dst.scale_x[d] = src.scale_x[s]; dst.m_scale_x[d] = src.m_scale_x[s]; dst.v_scale_x[d] = src.v_scale_x[s];
-        dst.scale_y[d] = src.scale_y[s]; dst.m_scale_y[d] = src.m_scale_y[s]; dst.v_scale_y[d] = src.v_scale_y[s];
-        dst.scale_z[d] = src.scale_z[s]; dst.m_scale_z[d] = src.m_scale_z[s]; dst.v_scale_z[d] = src.v_scale_z[s];
-        dst.rot_w[d] = src.rot_w[s]; dst.m_rot_w[d] = src.m_rot_w[s]; dst.v_rot_w[d] = src.v_rot_w[s];
-        dst.rot_x[d] = src.rot_x[s]; dst.m_rot_x[d] = src.m_rot_x[s]; dst.v_rot_x[d] = src.v_rot_x[s];
-        dst.rot_y[d] = src.rot_y[s]; dst.m_rot_y[d] = src.m_rot_y[s]; dst.v_rot_y[d] = src.v_rot_y[s];
-        dst.rot_z[d] = src.rot_z[s]; dst.m_rot_z[d] = src.m_rot_z[s]; dst.v_rot_z[d] = src.v_rot_z[s];
-        dst.opacity[d] = src.opacity[s]; dst.m_opacity[d] = src.m_opacity[s]; dst.v_opacity[d] = src.v_opacity[s];
-        dst.sh_dc_r[d] = src.sh_dc_r[s]; dst.m_sh_dc_r[d] = src.m_sh_dc_r[s]; dst.v_sh_dc_r[d] = src.v_sh_dc_r[s];
-        dst.sh_dc_g[d] = src.sh_dc_g[s]; dst.m_sh_dc_g[d] = src.m_sh_dc_g[s]; dst.v_sh_dc_g[d] = src.v_sh_dc_g[s];
-        dst.sh_dc_b[d] = src.sh_dc_b[s]; dst.m_sh_dc_b[d] = src.m_sh_dc_b[s]; dst.v_sh_dc_b[d] = src.v_sh_dc_b[s];
-        for (size_t k = 0; k < kSH_L1_FLOATS; ++k) {
-            const size_t si = k * src.capacity + s;
-            const size_t di = k * dst.capacity + d;
-            dst.sh_l1[di] = src.sh_l1[si];
-            dst.m_sh_l1[di] = src.m_sh_l1[si];
-            dst.v_sh_l1[di] = src.v_sh_l1[si];
-        }
-        if (src.has_sh_l23 && dst.has_sh_l23 && src.sh_l23 && dst.sh_l23) {
-            for (size_t k = 0; k < kSH_L23_FLOATS; ++k) {
-                const size_t si = k * src.capacity + s;
-                const size_t di = k * dst.capacity + d;
-                dst.sh_l23[di] = src.sh_l23[si];
-                dst.m_sh_l23[di] = src.m_sh_l23[si];
-                dst.v_sh_l23[di] = src.v_sh_l23[si];
-            }
-        }
-    } else if (tid < num_keep + num_clone) {
-        const size_t s = clone_src_idx[tid - num_keep];
-        const size_t d = tid;
-        dst.pos_x[d] = src.pos_x[s];
-        dst.pos_y[d] = src.pos_y[s];
-        dst.pos_z[d] = src.pos_z[s];
-        dst.scale_x[d] = src.scale_x[s];
-        dst.scale_y[d] = src.scale_y[s];
-        dst.scale_z[d] = src.scale_z[s];
-        dst.rot_w[d] = src.rot_w[s];
-        dst.rot_x[d] = src.rot_x[s];
-        dst.rot_y[d] = src.rot_y[s];
-        dst.rot_z[d] = src.rot_z[s];
-        dst.opacity[d] = src.opacity[s];
-        dst.sh_dc_r[d] = src.sh_dc_r[s];
-        dst.sh_dc_g[d] = src.sh_dc_g[s];
-        dst.sh_dc_b[d] = src.sh_dc_b[s];
-        copy_sh(s, d);
-        // Adam m/v stay zeroed from allocate_zero.
-    } else {
-        const size_t split_i = tid - (num_keep + num_clone);
-        const size_t s = split_src_idx[split_i >> 1];
-        const size_t d = tid;
-
-        uint32_t rng = seed ^ static_cast<uint32_t>(tid * 747796405u + 2891336453u);
-        const float sx = expf(fminf(fmaxf(src.scale_x[s], -12.0f), 6.0f));
-        const float sy = expf(fminf(fmaxf(src.scale_y[s], -12.0f), 6.0f));
-        const float sz = expf(fminf(fmaxf(src.scale_z[s], -12.0f), 6.0f));
-
-        float qw = src.rot_w[s], qx = src.rot_x[s], qy = src.rot_y[s], qz = src.rot_z[s];
-        const float qinv = rsqrtf(fmaxf(qw * qw + qx * qx + qy * qy + qz * qz, 1e-12f));
-        float Rq[9];
-        quat_to_rot(qw * qinv, qx * qinv, qy * qinv, qz * qinv, Rq);
-
-        const float rx = rand_normal(rng) * sx;
-        const float ry = rand_normal(rng) * sy;
-        const float rz = rand_normal(rng) * sz;
-
-        dst.pos_x[d] = src.pos_x[s] + Rq[0] * rx + Rq[1] * ry + Rq[2] * rz;
-        dst.pos_y[d] = src.pos_y[s] + Rq[3] * rx + Rq[4] * ry + Rq[5] * rz;
-        dst.pos_z[d] = src.pos_z[s] + Rq[6] * rx + Rq[7] * ry + Rq[8] * rz;
-
-        constexpr float kLogSplitFactor = 0.470003629f; // log(1.6)
-        dst.scale_x[d] = src.scale_x[s] - kLogSplitFactor;
-        dst.scale_y[d] = src.scale_y[s] - kLogSplitFactor;
-        dst.scale_z[d] = src.scale_z[s] - kLogSplitFactor;
-        dst.rot_w[d] = src.rot_w[s];
-        dst.rot_x[d] = src.rot_x[s];
-        dst.rot_y[d] = src.rot_y[s];
-        dst.rot_z[d] = src.rot_z[s];
-        dst.opacity[d] = src.opacity[s];
-        dst.sh_dc_r[d] = src.sh_dc_r[s];
-        dst.sh_dc_g[d] = src.sh_dc_g[s];
-        dst.sh_dc_b[d] = src.sh_dc_b[s];
-        copy_sh(s, d);
-    }
-}
-
 } // namespace
 
 CameraView make_camera_view(
@@ -1727,32 +1596,7 @@ Rasterizer::DensifyReport Rasterizer::densify_and_prune(
         return rep;
     }
 
-    // Reallocate new compact model with modest headroom.
-    const size_t new_cap = std::max<size_t>(new_count + 1024, (new_count * 5) / 4);
-    GaussianModel next;
-    next.allocate(new_cap, model.has_sh_l23);
-    next.count = new_count;
-    next.active_sh_degree = model.active_sh_degree;
-    next.max_sh_degree = model.max_sh_degree;
-
-    DeviceBuffer<uint32_t> d_keep, d_clone, d_split;
-    if (!keep_idx.empty()) { d_keep.allocate(keep_idx.size()); d_keep.upload(keep_idx.data(), keep_idx.size()); }
-    if (!clone_idx.empty()) { d_clone.allocate(clone_idx.size()); d_clone.upload(clone_idx.data(), clone_idx.size()); }
-    if (!split_idx.empty()) { d_split.allocate(split_idx.size()); d_split.upload(split_idx.data(), split_idx.size()); }
-
-    const uint32_t blocks = static_cast<uint32_t>((new_count + kThreads - 1) / kThreads);
-    gather_copy_kernel<<<blocks, kThreads>>>(
-        model.view(), next.view(),
-        d_keep.data(), keep_idx.size(),
-        d_clone.data(), clone_idx.size(),
-        d_split.data(), split_idx.size(),
-        seed
-    );
-    CUDA_CHECK_LAST();
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    model = std::move(next);
-    model.reset_densify_stats();
+    compact_model_per_array(model, keep_idx, clone_idx, split_idx, seed, nullptr);
     return rep;
 }
 

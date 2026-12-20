@@ -369,14 +369,18 @@
     const dv = new DataView(arrayBuffer);
     const jsonLen = dv.getUint32(0, true);
     const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(arrayBuffer, 4, jsonLen)));
-    if (meta.format !== "fluxgs-native-q1") {
-      throw new Error(`Unsupported format "${meta.format}" (expected "fluxgs-native-q1").`);
+    if (meta.format !== "fluxgs-native-q1" && meta.format !== "fluxgs-native-q2") {
+      throw new Error(`Unsupported format "${meta.format}" (expected "fluxgs-native-q1" or "fluxgs-native-q2").`);
     }
     const base = 4 + jsonLen;
     const n = meta.num_gaussians;
+    const isTiledQ2 = (meta.format === "fluxgs-native-q2" && meta.chunk_bounds && meta.chunk_size > 0);
+    const getF32 = (desc) => new Float32Array(arrayBuffer.slice(base + desc.offset, base + desc.offset + desc.length));
     const getU16 = (desc) => new Uint16Array(arrayBuffer.slice(base + desc.offset, base + desc.offset + desc.length));
     const getU8  = (desc) => new Uint8Array(arrayBuffer, base + desc.offset, desc.length);
 
+    const chunkBounds = isTiledQ2 ? getF32(meta.chunk_bounds) : null;
+    const chunkSize = isTiledQ2 ? meta.chunk_size : 0;
     const qxyz = getU16(meta.xyz);
     const qscale = getU8(meta.scale);
     const qrot = getU8(meta.rotation);
@@ -412,9 +416,17 @@
     const stride = Math.max(1, (n / 4096) | 0);
     for (let i = 0; i < n; i++) {
       const i3 = i * 3, i4 = i * 4, i9 = i * 9;
-      const px = xMin[0] + (qxyz[i3]   / 65535) * xScale[0];
-      const py = xMin[1] + (qxyz[i3+1] / 65535) * xScale[1];
-      const pz = xMin[2] + (qxyz[i3+2] / 65535) * xScale[2];
+      let px, py, pz;
+      if (isTiledQ2) {
+        const co = ((i / chunkSize) | 0) * 6;
+        px = chunkBounds[co]     + (qxyz[i3]   / 65535) * chunkBounds[co + 3];
+        py = chunkBounds[co + 1] + (qxyz[i3+1] / 65535) * chunkBounds[co + 4];
+        pz = chunkBounds[co + 2] + (qxyz[i3+2] / 65535) * chunkBounds[co + 5];
+      } else {
+        px = xMin[0] + (qxyz[i3]   / 65535) * xScale[0];
+        py = xMin[1] + (qxyz[i3+1] / 65535) * xScale[1];
+        pz = xMin[2] + (qxyz[i3+2] / 65535) * xScale[2];
+      }
       src.pos[i3] = px; src.pos[i3+1] = py; src.pos[i3+2] = pz;
       if (i % stride === 0) { xs.push(px); ys.push(py); zs.push(pz); }
 

@@ -397,9 +397,11 @@ int main(int argc, char** argv) {
                         opts.seed + static_cast<uint32_t>(iter)
                     );
                     std::printf(
-                        "  [flux-densify @ %d] %zuv imp_q=%.4f prune_q=%.4f | +%zu cloned, %zu split, -%zu pruned (flux=%zu) -> %zu Gaussians\n",
+                        "  [flux-densify @ %d] %zuv imp_q=%.4f prune_q=%.4f | +%zu cloned, %zu split, -%zu pruned (flux=%zu) -> %zu | compact_extra=%.1fMB (vs %.1fMB clone)\n",
                         iter, rep.views_scored, rep.importance_thresh, rep.prune_thresh,
-                        rep.cloned, rep.split, rep.pruned, rep.pruned_by_flux, model.count
+                        rep.cloned, rep.split, rep.pruned, rep.pruned_by_flux, model.count,
+                        static_cast<double>(rep.compact_extra_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(rep.compact_vs_clone_bytes) / (1024.0 * 1024.0)
                     );
                 } else {
                     const auto rep = rasterizer.densify_and_prune(
@@ -462,8 +464,11 @@ int main(int argc, char** argv) {
                 if (opts.enable_mlp && !sh_mlp.is_initialized()) {
                     sh_mlp.init(opts.seed + 2026u);
                     std::printf(
-                        "  [flux-mlp @ %d] Enabled 4-layer SH enhancement MLP (%zu params, lr=%.4g)\n",
-                        iter, fluxgs::ShEnhancementMLP::kNumParams, opts.mlp_lr
+                        "  [flux-mlp @ %d] Enabled chunked 4-layer SH MLP (%zu params, chunk=%zu, max_scratch=%.1fMB, lr=%.4g)\n",
+                        iter, fluxgs::ShEnhancementMLP::kNumParams,
+                        fluxgs::ShEnhancementMLP::kChunkSize,
+                        static_cast<double>(fluxgs::ShEnhancementMLP::kChunkSize * (23 + 128 + 64 + 32 + 12 + 32 + 64 + 128) * sizeof(float)) / (1024.0 * 1024.0),
+                        opts.mlp_lr
                     );
                 }
                 std::fflush(stdout);

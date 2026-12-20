@@ -22,6 +22,9 @@ public:
     static constexpr int kH2Dim = 64;
     static constexpr int kH3Dim = 32;
     static constexpr int kOutDim = 12;
+    // Fixed chunk ceiling for backward recompute/activation scratch:
+    //   483 floats * 65536 * 4 B = 120.75 MB max regardless of scene size (100k or 10M splats).
+    static constexpr size_t kChunkSize = 65536;
 
     static constexpr size_t kNumParams =
         (kInDim * kH1Dim + kH1Dim) +
@@ -68,16 +71,20 @@ public:
     void release_all();
 
     size_t param_bytes() const noexcept { return params_.bytes(); }
+    size_t scratch_bytes() const noexcept {
+        return act_x_.bytes() + act_h1_.bytes() + act_h2_.bytes() + act_h3_.bytes() +
+               d_out_buf_.bytes() + d_h3_buf_.bytes() + d_h2_buf_.bytes() + d_h1_buf_.bytes();
+    }
     size_t total_bytes() const noexcept {
         return params_.bytes() + grads_.bytes() + adam_m_.bytes() + adam_v_.bytes() +
-               act_x_.bytes() + act_h1_.bytes() + act_h2_.bytes() + act_h3_.bytes();
+               scratch_bytes();
     }
 
 private:
-    void ensure_activation_buffers(size_t count);
+    void ensure_chunk_buffers(size_t model_count);
 
     bool initialized_ = false;
-    size_t cached_count_ = 0;
+    size_t act_stride_ = 0;
 
     // Packed weights & biases: [W0, b0, W1, b1, W2, b2, W3, b3]
     DeviceBuffer<float> params_;

@@ -138,122 +138,6 @@ __device__ __forceinline__ float rand_normal_flux(uint32_t& state) {
     return sqrtf(-2.0f * logf(u1)) * cosf(kTwoPi * u2);
 }
 
-__device__ __forceinline__ void copy_sh_flux(
-    const GaussianDeviceView& src,
-    GaussianDeviceView& dst,
-    size_t s_id,
-    size_t d_id
-) {
-    for (size_t k = 0; k < kSH_L1_FLOATS; ++k) {
-        dst.sh_l1[k * dst.capacity + d_id] = src.sh_l1[k * src.capacity + s_id];
-    }
-    if (src.has_sh_l23 && dst.has_sh_l23 && src.sh_l23 && dst.sh_l23) {
-        for (size_t k = 0; k < kSH_L23_FLOATS; ++k) {
-            dst.sh_l23[k * dst.capacity + d_id] = src.sh_l23[k * src.capacity + s_id];
-        }
-    }
-}
-
-__global__ void flux_gather_copy_kernel(
-    GaussianDeviceView src,
-    GaussianDeviceView dst,
-    const uint32_t* __restrict__ keep_idx,
-    size_t num_keep,
-    const uint32_t* __restrict__ clone_src_idx,
-    size_t num_clone,
-    const uint32_t* __restrict__ split_src_idx,
-    size_t num_split,
-    uint32_t seed
-) {
-    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t total_out = num_keep + num_clone + 2 * num_split;
-    if (tid >= total_out) return;
-
-    if (tid < num_keep) {
-        const size_t s = keep_idx[tid];
-        const size_t d = tid;
-        dst.pos_x[d] = src.pos_x[s]; dst.m_pos_x[d] = src.m_pos_x[s]; dst.v_pos_x[d] = src.v_pos_x[s];
-        dst.pos_y[d] = src.pos_y[s]; dst.m_pos_y[d] = src.m_pos_y[s]; dst.v_pos_y[d] = src.v_pos_y[s];
-        dst.pos_z[d] = src.pos_z[s]; dst.m_pos_z[d] = src.m_pos_z[s]; dst.v_pos_z[d] = src.v_pos_z[s];
-        dst.scale_x[d] = src.scale_x[s]; dst.m_scale_x[d] = src.m_scale_x[s]; dst.v_scale_x[d] = src.v_scale_x[s];
-        dst.scale_y[d] = src.scale_y[s]; dst.m_scale_y[d] = src.m_scale_y[s]; dst.v_scale_y[d] = src.v_scale_y[s];
-        dst.scale_z[d] = src.scale_z[s]; dst.m_scale_z[d] = src.m_scale_z[s]; dst.v_scale_z[d] = src.v_scale_z[s];
-        dst.rot_w[d] = src.rot_w[s]; dst.m_rot_w[d] = src.m_rot_w[s]; dst.v_rot_w[d] = src.v_rot_w[s];
-        dst.rot_x[d] = src.rot_x[s]; dst.m_rot_x[d] = src.m_rot_x[s]; dst.v_rot_x[d] = src.v_rot_x[s];
-        dst.rot_y[d] = src.rot_y[s]; dst.m_rot_y[d] = src.m_rot_y[s]; dst.v_rot_y[d] = src.v_rot_y[s];
-        dst.rot_z[d] = src.rot_z[s]; dst.m_rot_z[d] = src.m_rot_z[s]; dst.v_rot_z[d] = src.v_rot_z[s];
-        dst.opacity[d] = src.opacity[s]; dst.m_opacity[d] = src.m_opacity[s]; dst.v_opacity[d] = src.v_opacity[s];
-        dst.sh_dc_r[d] = src.sh_dc_r[s]; dst.m_sh_dc_r[d] = src.m_sh_dc_r[s]; dst.v_sh_dc_r[d] = src.v_sh_dc_r[s];
-        dst.sh_dc_g[d] = src.sh_dc_g[s]; dst.m_sh_dc_g[d] = src.m_sh_dc_g[s]; dst.v_sh_dc_g[d] = src.v_sh_dc_g[s];
-        dst.sh_dc_b[d] = src.sh_dc_b[s]; dst.m_sh_dc_b[d] = src.m_sh_dc_b[s]; dst.v_sh_dc_b[d] = src.v_sh_dc_b[s];
-        for (size_t k = 0; k < kSH_L1_FLOATS; ++k) {
-            const size_t si = k * src.capacity + s;
-            const size_t di = k * dst.capacity + d;
-            dst.sh_l1[di] = src.sh_l1[si];
-            dst.m_sh_l1[di] = src.m_sh_l1[si];
-            dst.v_sh_l1[di] = src.v_sh_l1[si];
-        }
-        if (src.has_sh_l23 && dst.has_sh_l23 && src.sh_l23 && dst.sh_l23) {
-            for (size_t k = 0; k < kSH_L23_FLOATS; ++k) {
-                const size_t si = k * src.capacity + s;
-                const size_t di = k * dst.capacity + d;
-                dst.sh_l23[di] = src.sh_l23[si];
-                dst.m_sh_l23[di] = src.m_sh_l23[si];
-                dst.v_sh_l23[di] = src.v_sh_l23[si];
-            }
-        }
-    } else if (tid < num_keep + num_clone) {
-        const size_t s = clone_src_idx[tid - num_keep];
-        const size_t d = tid;
-        dst.pos_x[d] = src.pos_x[s];
-        dst.pos_y[d] = src.pos_y[s];
-        dst.pos_z[d] = src.pos_z[s];
-        dst.scale_x[d] = src.scale_x[s];
-        dst.scale_y[d] = src.scale_y[s];
-        dst.scale_z[d] = src.scale_z[s];
-        dst.rot_w[d] = src.rot_w[s];
-        dst.rot_x[d] = src.rot_x[s];
-        dst.rot_y[d] = src.rot_y[s];
-        dst.rot_z[d] = src.rot_z[s];
-        dst.opacity[d] = src.opacity[s];
-        dst.sh_dc_r[d] = src.sh_dc_r[s];
-        dst.sh_dc_g[d] = src.sh_dc_g[s];
-        dst.sh_dc_b[d] = src.sh_dc_b[s];
-        copy_sh_flux(src, dst, s, d);
-    } else {
-        const size_t split_i = tid - (num_keep + num_clone);
-        const size_t s = split_src_idx[split_i >> 1];
-        const size_t d = tid;
-        uint32_t rng = seed ^ static_cast<uint32_t>(tid * 747796405u + 2891336453u);
-        const float sx = expf(fminf(fmaxf(src.scale_x[s], -12.0f), 6.0f));
-        const float sy = expf(fminf(fmaxf(src.scale_y[s], -12.0f), 6.0f));
-        const float sz = expf(fminf(fmaxf(src.scale_z[s], -12.0f), 6.0f));
-        float qw = src.rot_w[s], qx = src.rot_x[s], qy = src.rot_y[s], qz = src.rot_z[s];
-        const float qinv = rsqrtf(fmaxf(qw * qw + qx * qx + qy * qy + qz * qz, 1e-12f));
-        float Rq[9];
-        quat_to_rot_flux(qw * qinv, qx * qinv, qy * qinv, qz * qinv, Rq);
-        const float rx = rand_normal_flux(rng) * sx;
-        const float ry = rand_normal_flux(rng) * sy;
-        const float rz = rand_normal_flux(rng) * sz;
-        dst.pos_x[d] = src.pos_x[s] + Rq[0] * rx + Rq[1] * ry + Rq[2] * rz;
-        dst.pos_y[d] = src.pos_y[s] + Rq[3] * rx + Rq[4] * ry + Rq[5] * rz;
-        dst.pos_z[d] = src.pos_z[s] + Rq[6] * rx + Rq[7] * ry + Rq[8] * rz;
-        constexpr float kLogSplitFactor = 0.470003629f; // log(1.6)
-        dst.scale_x[d] = src.scale_x[s] - kLogSplitFactor;
-        dst.scale_y[d] = src.scale_y[s] - kLogSplitFactor;
-        dst.scale_z[d] = src.scale_z[s] - kLogSplitFactor;
-        dst.rot_w[d] = src.rot_w[s];
-        dst.rot_x[d] = src.rot_x[s];
-        dst.rot_y[d] = src.rot_y[s];
-        dst.rot_z[d] = src.rot_z[s];
-        dst.opacity[d] = src.opacity[s];
-        dst.sh_dc_r[d] = src.sh_dc_r[s];
-        dst.sh_dc_g[d] = src.sh_dc_g[s];
-        dst.sh_dc_b[d] = src.sh_dc_b[s];
-        copy_sh_flux(src, dst, s, d);
-    }
-}
-
 glm::vec3 estimate_scene_center(const std::vector<ColmapImage>& images) {
     glm::mat3 A(0.0f);
     glm::vec3 b(0.0f);
@@ -475,6 +359,287 @@ float compute_quantile_cub(
     return val;
 }
 
+// Precomputes jittered world positions for the 2 * num_split child Gaussians into tiny
+// temporary arrays (2 * num_split floats each) so pos_x/y/z can be compacted one array at a time.
+__global__ void compute_split_positions_kernel(
+    GaussianDeviceView src,
+    const uint32_t* __restrict__ split_src_idx,
+    size_t num_split,
+    float* __restrict__ out_px,
+    float* __restrict__ out_py,
+    float* __restrict__ out_pz,
+    uint32_t seed
+) {
+    const size_t split_i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (split_i >= 2 * num_split) return;
+    const size_t s = split_src_idx[split_i >> 1];
+
+    uint32_t rng = seed ^ static_cast<uint32_t>(split_i * 747796405u + 2891336453u);
+    const float sx = expf(fminf(fmaxf(src.scale_x[s], -12.0f), 6.0f));
+    const float sy = expf(fminf(fmaxf(src.scale_y[s], -12.0f), 6.0f));
+    const float sz = expf(fminf(fmaxf(src.scale_z[s], -12.0f), 6.0f));
+    float qw = src.rot_w[s], qx = src.rot_x[s], qy = src.rot_y[s], qz = src.rot_z[s];
+    const float qinv = rsqrtf(fmaxf(qw * qw + qx * qx + qy * qy + qz * qz, 1e-12f));
+    float Rq[9];
+    quat_to_rot_flux(qw * qinv, qx * qinv, qy * qinv, qz * qinv, Rq);
+    const float rx = rand_normal_flux(rng) * sx;
+    const float ry = rand_normal_flux(rng) * sy;
+    const float rz = rand_normal_flux(rng) * sz;
+
+    out_px[split_i] = src.pos_x[s] + Rq[0] * rx + Rq[1] * ry + Rq[2] * rz;
+    out_py[split_i] = src.pos_y[s] + Rq[3] * rx + Rq[4] * ry + Rq[5] * rz;
+    out_pz[split_i] = src.pos_z[s] + Rq[6] * rx + Rq[7] * ry + Rq[8] * rz;
+}
+
+__global__ void compact_scalar_array_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const uint32_t* __restrict__ keep_idx,
+    size_t num_keep,
+    const uint32_t* __restrict__ clone_idx,
+    size_t num_clone,
+    const uint32_t* __restrict__ split_idx,
+    size_t num_split,
+    const float* __restrict__ split_override,
+    float split_delta,
+    bool is_moment
+) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = num_keep + num_clone + 2 * num_split;
+    if (tid >= total) return;
+
+    if (tid < num_keep) {
+        dst[tid] = src[keep_idx[tid]];
+    } else if (tid < num_keep + num_clone) {
+        dst[tid] = is_moment ? 0.0f : src[clone_idx[tid - num_keep]];
+    } else {
+        const size_t split_i = tid - (num_keep + num_clone);
+        if (is_moment) {
+            dst[tid] = 0.0f;
+        } else if (split_override) {
+            dst[tid] = split_override[split_i];
+        } else {
+            dst[tid] = src[split_idx[split_i >> 1]] + split_delta;
+        }
+    }
+}
+
+__global__ void compact_sh_planar_kernel(
+    const float* __restrict__ src,
+    size_t src_cap,
+    float* __restrict__ dst,
+    size_t dst_cap,
+    size_t num_slots,
+    const uint32_t* __restrict__ keep_idx,
+    size_t num_keep,
+    const uint32_t* __restrict__ clone_idx,
+    size_t num_clone,
+    const uint32_t* __restrict__ split_idx,
+    size_t num_split,
+    bool is_moment
+) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = num_keep + num_clone + 2 * num_split;
+    if (tid >= total) return;
+
+    size_t s = 0;
+    bool zero_out = false;
+    if (tid < num_keep) {
+        s = keep_idx[tid];
+    } else if (tid < num_keep + num_clone) {
+        s = clone_idx[tid - num_keep];
+        zero_out = is_moment;
+    } else {
+        s = split_idx[(tid - (num_keep + num_clone)) >> 1];
+        zero_out = is_moment;
+    }
+
+    for (size_t k = 0; k < num_slots; ++k) {
+        dst[k * dst_cap + tid] = zero_out ? 0.0f : src[k * src_cap + s];
+    }
+}
+
+size_t compact_model_per_array(
+    GaussianModel& model,
+    const std::vector<uint32_t>& keep_idx,
+    const std::vector<uint32_t>& clone_idx,
+    const std::vector<uint32_t>& split_idx,
+    uint32_t seed,
+    size_t* out_vs_clone_bytes
+) {
+    const size_t num_keep = keep_idx.size();
+    const size_t num_clone = clone_idx.size();
+    const size_t num_split = split_idx.size();
+    const size_t new_count = num_keep + num_clone + 2 * num_split;
+    if (new_count == 0) {
+        model.count = 0;
+        return 0;
+    }
+
+    const size_t old_cap = model.capacity;
+    const bool need_grow = (new_count > old_cap);
+    const size_t new_cap = need_grow
+        ? std::max<size_t>(new_count + 1024, (new_count * 5) / 4)
+        : old_cap;
+
+    // Estimate what a full duplicate GaussianModel allocation would have temporarily cost.
+    if (out_vs_clone_bytes) {
+        const size_t floats_per_g = model.has_sh_l23
+            ? (14 * 3 + 4 + (kSH_L1_FLOATS + kSH_L23_FLOATS) * 3)
+            : (14 * 3 + 4 + kSH_L1_FLOATS * 3);
+        *out_vs_clone_bytes = floats_per_g * new_cap * sizeof(float);
+    }
+
+    size_t peak_extra = 0;
+    DeviceBuffer<uint32_t> d_keep, d_clone, d_split;
+    if (num_keep > 0)  { d_keep.allocate(num_keep);   d_keep.upload(keep_idx.data(), num_keep); }
+    if (num_clone > 0) { d_clone.allocate(num_clone); d_clone.upload(clone_idx.data(), num_clone); }
+    if (num_split > 0) { d_split.allocate(num_split); d_split.upload(split_idx.data(), num_split); }
+    const size_t idx_bytes = d_keep.bytes() + d_clone.bytes() + d_split.bytes();
+
+    // Precompute jittered positions only for the 2 * num_split children (tiny vs N).
+    DeviceBuffer<float> split_px, split_py, split_pz;
+    if (num_split > 0) {
+        const size_t n_children = 2 * num_split;
+        split_px.allocate(n_children);
+        split_py.allocate(n_children);
+        split_pz.allocate(n_children);
+        const uint32_t sb = static_cast<uint32_t>((n_children + kThreads - 1) / kThreads);
+        compute_split_positions_kernel<<<sb, kThreads>>>(
+            model.view(), d_split.data(), num_split,
+            split_px.data(), split_py.data(), split_pz.data(), seed
+        );
+        CUDA_CHECK_LAST();
+    }
+    const size_t split_bytes = split_px.bytes() + split_py.bytes() + split_pz.bytes();
+
+    // Single reusable scalar temp buffer (new_cap floats).
+    DeviceBuffer<float> tmp;
+    tmp.allocate(new_cap);
+    peak_extra = std::max(peak_extra, idx_bytes + split_bytes + tmp.bytes());
+
+    const uint32_t blocks = static_cast<uint32_t>((new_count + kThreads - 1) / kThreads);
+    auto compact_one = [&](DeviceBuffer<float>& buf, const float* split_ov, float split_delta, bool is_moment) {
+        compact_scalar_array_kernel<<<blocks, kThreads>>>(
+            buf.data(), tmp.data(),
+            d_keep.data(), num_keep,
+            d_clone.data(), num_clone,
+            d_split.data(), num_split,
+            split_ov, split_delta, is_moment
+        );
+        CUDA_CHECK_LAST();
+        if (need_grow) {
+            std::swap(buf, tmp);
+        } else {
+            CUDA_CHECK(cudaMemcpy(buf.data(), tmp.data(), new_count * sizeof(float), cudaMemcpyDeviceToDevice));
+        }
+    };
+
+    constexpr float kNegLogSplitFactor = -0.470003629f; // -log(1.6)
+
+    // Compact scalar parameters + Adam m/v one array at a time.
+    compact_one(model.pos_x, split_px.data(), 0.0f, false);
+    compact_one(model.pos_y, split_py.data(), 0.0f, false);
+    compact_one(model.pos_z, split_pz.data(), 0.0f, false);
+    split_px.free(); split_py.free(); split_pz.free();
+
+    compact_one(model.m_pos_x, nullptr, 0.0f, true); compact_one(model.v_pos_x, nullptr, 0.0f, true);
+    compact_one(model.m_pos_y, nullptr, 0.0f, true); compact_one(model.v_pos_y, nullptr, 0.0f, true);
+    compact_one(model.m_pos_z, nullptr, 0.0f, true); compact_one(model.v_pos_z, nullptr, 0.0f, true);
+
+    compact_one(model.scale_x, nullptr, kNegLogSplitFactor, false);
+    compact_one(model.scale_y, nullptr, kNegLogSplitFactor, false);
+    compact_one(model.scale_z, nullptr, kNegLogSplitFactor, false);
+    compact_one(model.m_scale_x, nullptr, 0.0f, true); compact_one(model.v_scale_x, nullptr, 0.0f, true);
+    compact_one(model.m_scale_y, nullptr, 0.0f, true); compact_one(model.v_scale_y, nullptr, 0.0f, true);
+    compact_one(model.m_scale_z, nullptr, 0.0f, true); compact_one(model.v_scale_z, nullptr, 0.0f, true);
+
+    compact_one(model.rot_w, nullptr, 0.0f, false);
+    compact_one(model.rot_x, nullptr, 0.0f, false);
+    compact_one(model.rot_y, nullptr, 0.0f, false);
+    compact_one(model.rot_z, nullptr, 0.0f, false);
+    compact_one(model.m_rot_w, nullptr, 0.0f, true); compact_one(model.v_rot_w, nullptr, 0.0f, true);
+    compact_one(model.m_rot_x, nullptr, 0.0f, true); compact_one(model.v_rot_x, nullptr, 0.0f, true);
+    compact_one(model.m_rot_y, nullptr, 0.0f, true); compact_one(model.v_rot_y, nullptr, 0.0f, true);
+    compact_one(model.m_rot_z, nullptr, 0.0f, true); compact_one(model.v_rot_z, nullptr, 0.0f, true);
+
+    compact_one(model.opacity, nullptr, 0.0f, false);
+    compact_one(model.m_opacity, nullptr, 0.0f, true); compact_one(model.v_opacity, nullptr, 0.0f, true);
+
+    compact_one(model.sh_dc_r, nullptr, 0.0f, false);
+    compact_one(model.sh_dc_g, nullptr, 0.0f, false);
+    compact_one(model.sh_dc_b, nullptr, 0.0f, false);
+    compact_one(model.m_sh_dc_r, nullptr, 0.0f, true); compact_one(model.v_sh_dc_r, nullptr, 0.0f, true);
+    compact_one(model.m_sh_dc_g, nullptr, 0.0f, true); compact_one(model.v_sh_dc_g, nullptr, 0.0f, true);
+    compact_one(model.m_sh_dc_b, nullptr, 0.0f, true); compact_one(model.v_sh_dc_b, nullptr, 0.0f, true);
+
+    // Compact planar SH buffers one slot at a time when capacity fits, or one array at a time when growing.
+    auto compact_sh = [&](DeviceBuffer<float>& buf, size_t num_slots, bool is_moment) {
+        if (!buf) return;
+        if (!need_grow) {
+            for (size_t s = 0; s < num_slots; ++s) {
+                compact_scalar_array_kernel<<<blocks, kThreads>>>(
+                    buf.data() + s * old_cap, tmp.data(),
+                    d_keep.data(), num_keep,
+                    d_clone.data(), num_clone,
+                    d_split.data(), num_split,
+                    nullptr, 0.0f, is_moment
+                );
+                CUDA_CHECK_LAST();
+                CUDA_CHECK(cudaMemcpy(buf.data() + s * old_cap, tmp.data(), new_count * sizeof(float), cudaMemcpyDeviceToDevice));
+            }
+        } else {
+            DeviceBuffer<float> next_sh;
+            next_sh.allocate_zero(num_slots * new_cap);
+            peak_extra = std::max(peak_extra, idx_bytes + tmp.bytes() + next_sh.bytes());
+            compact_sh_planar_kernel<<<blocks, kThreads>>>(
+                buf.data(), old_cap, next_sh.data(), new_cap, num_slots,
+                d_keep.data(), num_keep,
+                d_clone.data(), num_clone,
+                d_split.data(), num_split,
+                is_moment
+            );
+            CUDA_CHECK_LAST();
+            buf = std::move(next_sh);
+        }
+    };
+
+    compact_sh(model.sh_l1, kSH_L1_FLOATS, false);
+    compact_sh(model.m_sh_l1, kSH_L1_FLOATS, true);
+    compact_sh(model.v_sh_l1, kSH_L1_FLOATS, true);
+    if (model.has_sh_l23 && model.sh_l23) {
+        compact_sh(model.sh_l23, kSH_L23_FLOATS, false);
+        compact_sh(model.m_sh_l23, kSH_L23_FLOATS, true);
+        compact_sh(model.v_sh_l23, kSH_L23_FLOATS, true);
+    }
+
+    tmp.free();
+
+    // Only reallocate gradient & stat buffers when capacity actually grew.
+    if (need_grow) {
+        model.g_pos_x.allocate_zero(new_cap); model.g_pos_y.allocate_zero(new_cap); model.g_pos_z.allocate_zero(new_cap);
+        model.g_scale_x.allocate_zero(new_cap); model.g_scale_y.allocate_zero(new_cap); model.g_scale_z.allocate_zero(new_cap);
+        model.g_rot_w.allocate_zero(new_cap); model.g_rot_x.allocate_zero(new_cap); model.g_rot_y.allocate_zero(new_cap); model.g_rot_z.allocate_zero(new_cap);
+        model.g_opacity.allocate_zero(new_cap);
+        model.g_sh_dc_r.allocate_zero(new_cap); model.g_sh_dc_g.allocate_zero(new_cap); model.g_sh_dc_b.allocate_zero(new_cap);
+        model.g_sh_l1.allocate_zero(kSH_L1_FLOATS * new_cap);
+        if (model.has_sh_l23) {
+            model.g_sh_l23.allocate_zero(kSH_L23_FLOATS * new_cap);
+        }
+        model.xyz_grad_accum.allocate_zero(new_cap);
+        model.xyz_grad_denom.allocate_zero(new_cap);
+        model.max_radii2d.allocate_zero(new_cap);
+        model.flux_view_err_accum.allocate_zero(new_cap);
+        model.capacity = new_cap;
+    }
+
+    CUDA_CHECK(cudaDeviceSynchronize());
+    model.count = new_count;
+    model.reset_densify_stats();
+    model.reset_flux_view_errors();
+    return peak_extra;
+}
+
 FluxDensifyReport flux_densify_and_prune(
     GaussianModel& model,
     const DeviceBuffer<float>& flux_importance,
@@ -562,32 +727,9 @@ FluxDensifyReport flux_densify_and_prune(
         return rep;
     }
 
-    const size_t new_cap = std::max<size_t>(new_count + 1024, (new_count * 5) / 4);
-    GaussianModel next;
-    next.allocate(new_cap, model.has_sh_l23);
-    next.count = new_count;
-    next.active_sh_degree = model.active_sh_degree;
-    next.max_sh_degree = model.max_sh_degree;
-
-    DeviceBuffer<uint32_t> d_keep, d_clone, d_split;
-    if (!keep_idx.empty()) { d_keep.allocate(keep_idx.size()); d_keep.upload(keep_idx.data(), keep_idx.size()); }
-    if (!clone_idx.empty()) { d_clone.allocate(clone_idx.size()); d_clone.upload(clone_idx.data(), clone_idx.size()); }
-    if (!split_idx.empty()) { d_split.allocate(split_idx.size()); d_split.upload(split_idx.data(), split_idx.size()); }
-
-    const uint32_t blocks = static_cast<uint32_t>((new_count + kThreads - 1) / kThreads);
-    flux_gather_copy_kernel<<<blocks, kThreads>>>(
-        model.view(), next.view(),
-        d_keep.data(), keep_idx.size(),
-        d_clone.data(), clone_idx.size(),
-        d_split.data(), split_idx.size(),
-        seed
+    rep.compact_extra_bytes = compact_model_per_array(
+        model, keep_idx, clone_idx, split_idx, seed, &rep.compact_vs_clone_bytes
     );
-    CUDA_CHECK_LAST();
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    model = std::move(next);
-    model.reset_densify_stats();
-    model.reset_flux_view_errors();
     return rep;
 }
 
@@ -618,30 +760,7 @@ size_t flux_final_prune(
     }
 
     if (pruned == 0 || keep_idx.empty()) return 0;
-    const size_t new_count = keep_idx.size();
-    const size_t new_cap = std::max<size_t>(new_count + 1024, (new_count * 5) / 4);
-    GaussianModel next;
-    next.allocate(new_cap, model.has_sh_l23);
-    next.count = new_count;
-    next.active_sh_degree = model.active_sh_degree;
-    next.max_sh_degree = model.max_sh_degree;
-
-    DeviceBuffer<uint32_t> d_keep;
-    d_keep.allocate(keep_idx.size());
-    d_keep.upload(keep_idx.data(), keep_idx.size());
-
-    const uint32_t blocks = static_cast<uint32_t>((new_count + kThreads - 1) / kThreads);
-    flux_gather_copy_kernel<<<blocks, kThreads>>>(
-        model.view(), next.view(),
-        d_keep.data(), keep_idx.size(),
-        nullptr, 0, nullptr, 0, 0
-    );
-    CUDA_CHECK_LAST();
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    model = std::move(next);
-    model.reset_densify_stats();
-    model.reset_flux_view_errors();
+    compact_model_per_array(model, keep_idx, {}, {}, 0, nullptr);
     return pruned;
 }
 

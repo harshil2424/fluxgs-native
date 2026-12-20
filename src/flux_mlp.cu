@@ -34,9 +34,11 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
     return val;
 }
 
-// Forward kernel using coalesced SoA layout [dim, stride] for cached activations.
+// Forward kernel using coalesced SoA layout [dim, stride] for cached chunk activations.
 __global__ void sh_mlp_forward_soa_kernel(
     GaussianDeviceView g,
+    size_t start_gid,
+    size_t chunk_count,
     size_t act_stride,
     const float* __restrict__ params,
     float* __restrict__ act_x,
@@ -51,7 +53,9 @@ __global__ void sh_mlp_forward_soa_kernel(
     bool add_to_base,
     double* __restrict__ offset_l1_sum
 ) {
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t local_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (local_idx >= chunk_count) return;
+    const size_t gid = start_gid + local_idx;
     if (gid >= g.count) return;
     const size_t cap = g.capacity;
 
@@ -104,7 +108,7 @@ __global__ void sh_mlp_forward_soa_kernel(
     x[22] = rz * r_inv;
 
     if (save_acts) {
-        for (int i = 0; i < I; ++i) act_x[static_cast<size_t>(i) * act_stride + gid] = x[i];
+        for (int i = 0; i < I; ++i) act_x[static_cast<size_t>(i) * act_stride + local_idx] = x[i];
     }
 
     // 2) Layer 0: Linear(23 -> 128) + ReLU
@@ -118,7 +122,7 @@ __global__ void sh_mlp_forward_soa_kernel(
         for (int i = 0; i < I; ++i) sum += row[i] * x[i];
         const float v = fmaxf(0.0f, sum);
         h1[o] = v;
-        if (save_acts) act_h1[static_cast<size_t>(o) * act_stride + gid] = v;
+        if (save_acts) act_h1[static_cast<size_t>(o) * act_stride + local_idx] = v;
     }
 
     // 3) Layer 1: Linear(128 -> 64) + ReLU
@@ -131,7 +135,7 @@ __global__ void sh_mlp_forward_soa_kernel(
         for (int i = 0; i < H1; ++i) sum += row[i] * h1[i];
         const float v = fmaxf(0.0f, sum);
         h2[o] = v;
-        if (save_acts) act_h2[static_cast<size_t>(o) * act_stride + gid] = v;
+        if (save_acts) act_h2[static_cast<size_t>(o) * act_stride + local_idx] = v;
     }
 
     // 4) Layer 2: Linear(64 -> 32) + ReLU
@@ -144,7 +148,7 @@ __global__ void sh_mlp_forward_soa_kernel(
         for (int i = 0; i < H2; ++i) sum += row[i] * h2[i];
         const float v = fmaxf(0.0f, sum);
         h3[o] = v;
-        if (save_acts) act_h3[static_cast<size_t>(o) * act_stride + gid] = v;
+        if (save_acts) act_h3[static_cast<size_t>(o) * act_stride + local_idx] = v;
     }
 
     // 5) Layer 3: Linear(32 -> 12)
@@ -180,9 +184,10 @@ __global__ void sh_mlp_forward_soa_kernel(
     }
 }
 
-// Stage A of backward: compute d_out, d_h3, d_h2, d_h1 in coalesced SoA layout (zero atomics!).
+// Stage A of backward: compute d_out, d_h3, d_h2, d_h1 for one chunk in coalesced SoA layout.
 __global__ void sh_mlp_bwd_acts_soa_kernel(
-    size_t count,
+    size_t start_gid,
+    size_t chunk_count,
     size_t cap,
     size_t act_stride,
     const float* __restrict__ params,
@@ -198,8 +203,9 @@ __global__ void sh_mlp_bwd_acts_soa_kernel(
     float* __restrict__ d_h2_buf,
     float* __restrict__ d_h1_buf
 ) {
-    const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (gid >= count) return;
+    const size_t local_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (local_idx >= chunk_count) return;
+    const size_t gid = start_gid + local_idx;
 
     constexpr int H1 = ShEnhancementMLP::kH1Dim;
     constexpr int H2 = ShEnhancementMLP::kH2Dim;
@@ -219,37 +225,37 @@ __global__ void sh_mlp_bwd_acts_soa_kernel(
         d_out[3 + k * 3 + 1] = isfinite(gg) ? gg : 0.0f;
         d_out[3 + k * 3 + 2] = isfinite(gb) ? gb : 0.0f;
     }
-    for (int o = 0; o < O; ++o) d_out_buf[static_cast<size_t>(o) * act_stride + gid] = d_out[o];
+    for (int o = 0; o < O; ++o) d_out_buf[static_cast<size_t>(o) * act_stride + local_idx] = d_out[o];
 
     const float* W3 = params + kOffW3;
     float d_h3[H3];
     for (int i = 0; i < H3; ++i) {
         float sum = 0.0f;
-        if (act_h3[static_cast<size_t>(i) * act_stride + gid] > 0.0f) {
+        if (act_h3[static_cast<size_t>(i) * act_stride + local_idx] > 0.0f) {
             for (int o = 0; o < O; ++o) sum += d_out[o] * W3[o * H3 + i];
         }
         d_h3[i] = sum;
-        d_h3_buf[static_cast<size_t>(i) * act_stride + gid] = sum;
+        d_h3_buf[static_cast<size_t>(i) * act_stride + local_idx] = sum;
     }
 
     const float* W2 = params + kOffW2;
     float d_h2[H2];
     for (int i = 0; i < H2; ++i) {
         float sum = 0.0f;
-        if (act_h2[static_cast<size_t>(i) * act_stride + gid] > 0.0f) {
+        if (act_h2[static_cast<size_t>(i) * act_stride + local_idx] > 0.0f) {
             for (int o = 0; o < H3; ++o) sum += d_h3[o] * W2[o * H2 + i];
         }
         d_h2[i] = sum;
-        d_h2_buf[static_cast<size_t>(i) * act_stride + gid] = sum;
+        d_h2_buf[static_cast<size_t>(i) * act_stride + local_idx] = sum;
     }
 
     const float* W1 = params + kOffW1;
     for (int i = 0; i < H1; ++i) {
         float sum = 0.0f;
-        if (act_h1[static_cast<size_t>(i) * act_stride + gid] > 0.0f) {
+        if (act_h1[static_cast<size_t>(i) * act_stride + local_idx] > 0.0f) {
             for (int o = 0; o < H2; ++o) sum += d_h2[o] * W1[o * H1 + i];
         }
-        d_h1_buf[static_cast<size_t>(i) * act_stride + gid] = sum;
+        d_h1_buf[static_cast<size_t>(i) * act_stride + local_idx] = sum;
     }
 }
 
@@ -340,7 +346,7 @@ __global__ void sh_mlp_bwd_bias_kernel(
     if (warp == 0) {
         float val = (lane < (blockDim.x >> 5)) ? s_warp[lane] : 0.0f;
         val = warp_reduce_sum(val);
-        if (lane == 0) db[o] = val;
+        if (lane == 0 && val != 0.0f) atomicAdd(&db[o], val);
     }
 }
 
@@ -398,13 +404,18 @@ void ShEnhancementMLP::init(uint32_t seed) {
     initialized_ = true;
 }
 
-void ShEnhancementMLP::ensure_activation_buffers(size_t count) {
-    if (act_x_.size() >= count * kInDim) return;
-    const size_t stride = std::max<size_t>(count + count / 4, 16384);
-    act_x_.allocate(stride * kInDim);
-    act_h1_.allocate(stride * kH1Dim);
-    act_h2_.allocate(stride * kH2Dim);
-    act_h3_.allocate(stride * kH3Dim);
+void ShEnhancementMLP::ensure_chunk_buffers(size_t model_count) {
+    const size_t needed = std::min(std::max<size_t>(model_count, 1024), kChunkSize);
+    if (act_stride_ >= needed) return;
+    act_stride_ = needed;
+    act_x_.allocate(act_stride_ * kInDim);
+    act_h1_.allocate(act_stride_ * kH1Dim);
+    act_h2_.allocate(act_stride_ * kH2Dim);
+    act_h3_.allocate(act_stride_ * kH3Dim);
+    d_out_buf_.allocate(act_stride_ * kOutDim);
+    d_h3_buf_.allocate(act_stride_ * kH3Dim);
+    d_h2_buf_.allocate(act_stride_ * kH2Dim);
+    d_h1_buf_.allocate(act_stride_ * kH1Dim);
 }
 
 void ShEnhancementMLP::forward_to_effective(
@@ -415,9 +426,6 @@ void ShEnhancementMLP::forward_to_effective(
     DeviceBuffer<float>& eff_l1
 ) {
     if (!initialized_ || model.count == 0) return;
-    ensure_activation_buffers(model.count);
-    cached_count_ = model.count;
-    const size_t act_stride = act_x_.size() / kInDim;
 
     if (eff_dc_r.size() < model.capacity) {
         eff_dc_r.allocate(model.capacity);
@@ -426,13 +434,14 @@ void ShEnhancementMLP::forward_to_effective(
         eff_l1.allocate(kSH_L1_FLOATS * model.capacity);
     }
 
+    // No activations saved in forward: keeps forward bandwidth clean and backward VRAM flat.
     GaussianDeviceView view = const_cast<GaussianModel&>(model).view();
     const uint32_t blocks = static_cast<uint32_t>((model.count + kThreads - 1) / kThreads);
     sh_mlp_forward_soa_kernel<<<blocks, kThreads>>>(
-        view, act_stride, params_.data(),
-        act_x_.data(), act_h1_.data(), act_h2_.data(), act_h3_.data(),
+        view, 0, model.count, 1, params_.data(),
+        nullptr, nullptr, nullptr, nullptr,
         eff_dc_r.data(), eff_dc_g.data(), eff_dc_b.data(), eff_l1.data(),
-        /*save_acts=*/true, /*add_to_base=*/true, /*offset_l1_sum=*/nullptr
+        /*save_acts=*/false, /*add_to_base=*/true, /*offset_l1_sum=*/nullptr
     );
     CUDA_CHECK_LAST();
 }
@@ -442,48 +451,55 @@ void ShEnhancementMLP::backward_and_step(
     int mlp_step,
     float lr
 ) {
-    if (!initialized_ || cached_count_ == 0 || model.count != cached_count_) return;
-    const size_t count = model.count;
-    const size_t act_stride = act_x_.size() / kInDim;
-
-    if (d_out_buf_.size() < act_stride * kOutDim) {
-        d_out_buf_.allocate(act_stride * kOutDim);
-        d_h3_buf_.allocate(act_stride * kH3Dim);
-        d_h2_buf_.allocate(act_stride * kH2Dim);
-        d_h1_buf_.allocate(act_stride * kH1Dim);
-    }
+    if (!initialized_ || model.count == 0) return;
+    ensure_chunk_buffers(model.count);
 
     grads_.zero();
 
-    // Stage A: compute backward activations (coalesced, zero atomics).
-    const uint32_t blocks_n = static_cast<uint32_t>((count + kThreads - 1) / kThreads);
-    sh_mlp_bwd_acts_soa_kernel<<<blocks_n, kThreads>>>(
-        count, model.capacity, act_stride,
-        params_.data(),
-        act_h1_.data(), act_h2_.data(), act_h3_.data(),
-        model.g_sh_dc_r.data(), model.g_sh_dc_g.data(), model.g_sh_dc_b.data(),
-        model.g_sh_l1.data(),
-        d_out_buf_.data(), d_h3_buf_.data(), d_h2_buf_.data(), d_h1_buf_.data()
-    );
-    CUDA_CHECK_LAST();
-
-    // Stage B: Split-K tiled shared-memory GEMM for dW and coalesced reduction for db.
+    GaussianDeviceView view = const_cast<GaussianModel&>(model).view();
     const dim3 blk(16, 16);
-    auto launch_layer = [&](int out_dim, int in_dim, const float* dY, const float* X, size_t w_off, size_t b_off) {
-        const dim3 grd((in_dim + 15) / 16, (out_dim + 15) / 16, kSplitK);
-        sh_mlp_bwd_weight_gemm_kernel<<<grd, blk>>>(
-            out_dim, in_dim, count, act_stride, dY, X, grads_.data() + w_off
-        );
-        sh_mlp_bwd_bias_kernel<<<out_dim, kThreads>>>(
-            out_dim, count, act_stride, dY, grads_.data() + b_off
-        );
-    };
 
-    launch_layer(kOutDim, kH3Dim, d_out_buf_.data(), act_h3_.data(), kOffW3, kOffB3);
-    launch_layer(kH3Dim,  kH2Dim, d_h3_buf_.data(),  act_h2_.data(), kOffW2, kOffB2);
-    launch_layer(kH2Dim,  kH1Dim, d_h2_buf_.data(),  act_h1_.data(), kOffW1, kOffB1);
-    launch_layer(kH1Dim,  kInDim, d_h1_buf_.data(),  act_x_.data(),  kOffW0, kOffB0);
-    CUDA_CHECK_LAST();
+    for (size_t offset = 0; offset < model.count; offset += kChunkSize) {
+        const size_t chunk_n = std::min(kChunkSize, model.count - offset);
+        const uint32_t blocks_c = static_cast<uint32_t>((chunk_n + kThreads - 1) / kThreads);
+
+        // Stage 1: recompute chunk forward activations into fixed-size scratch buffer.
+        sh_mlp_forward_soa_kernel<<<blocks_c, kThreads>>>(
+            view, offset, chunk_n, act_stride_, params_.data(),
+            act_x_.data(), act_h1_.data(), act_h2_.data(), act_h3_.data(),
+            nullptr, nullptr, nullptr, nullptr,
+            /*save_acts=*/true, /*add_to_base=*/false, /*offset_l1_sum=*/nullptr
+        );
+        CUDA_CHECK_LAST();
+
+        // Stage 2: compute chunk backward activations (coalesced, zero atomics).
+        sh_mlp_bwd_acts_soa_kernel<<<blocks_c, kThreads>>>(
+            offset, chunk_n, model.capacity, act_stride_,
+            params_.data(),
+            act_h1_.data(), act_h2_.data(), act_h3_.data(),
+            model.g_sh_dc_r.data(), model.g_sh_dc_g.data(), model.g_sh_dc_b.data(),
+            model.g_sh_l1.data(),
+            d_out_buf_.data(), d_h3_buf_.data(), d_h2_buf_.data(), d_h1_buf_.data()
+        );
+        CUDA_CHECK_LAST();
+
+        // Stage 3: accumulate chunk weight & bias gradients into grads_.
+        auto launch_layer = [&](int out_dim, int in_dim, const float* dY, const float* X, size_t w_off, size_t b_off) {
+            const dim3 grd((in_dim + 15) / 16, (out_dim + 15) / 16, kSplitK);
+            sh_mlp_bwd_weight_gemm_kernel<<<grd, blk>>>(
+                out_dim, in_dim, chunk_n, act_stride_, dY, X, grads_.data() + w_off
+            );
+            sh_mlp_bwd_bias_kernel<<<out_dim, kThreads>>>(
+                out_dim, chunk_n, act_stride_, dY, grads_.data() + b_off
+            );
+        };
+
+        launch_layer(kOutDim, kH3Dim, d_out_buf_.data(), act_h3_.data(), kOffW3, kOffB3);
+        launch_layer(kH3Dim,  kH2Dim, d_h3_buf_.data(),  act_h2_.data(), kOffW2, kOffB2);
+        launch_layer(kH2Dim,  kH1Dim, d_h2_buf_.data(),  act_h1_.data(), kOffW1, kOffB1);
+        launch_layer(kH1Dim,  kInDim, d_h1_buf_.data(),  act_x_.data(),  kOffW0, kOffB0);
+        CUDA_CHECK_LAST();
+    }
 
     constexpr float kBeta1 = 0.9f;
     constexpr float kBeta2 = 0.999f;
@@ -507,7 +523,7 @@ float ShEnhancementMLP::bake_into_model(GaussianModel& model) {
     GaussianDeviceView view = model.view();
     const uint32_t blocks = static_cast<uint32_t>((model.count + kThreads - 1) / kThreads);
     sh_mlp_forward_soa_kernel<<<blocks, kThreads>>>(
-        view, 1, params_.data(),
+        view, 0, model.count, 1, params_.data(),
         nullptr, nullptr, nullptr, nullptr,
         model.sh_dc_r.data(), model.sh_dc_g.data(), model.sh_dc_b.data(), model.sh_l1.data(),
         /*save_acts=*/false, /*add_to_base=*/true, d_l1_sum.data()
@@ -522,7 +538,11 @@ float ShEnhancementMLP::bake_into_model(GaussianModel& model) {
     act_h1_.free();
     act_h2_.free();
     act_h3_.free();
-    cached_count_ = 0;
+    d_out_buf_.free();
+    d_h3_buf_.free();
+    d_h2_buf_.free();
+    d_h1_buf_.free();
+    act_stride_ = 0;
 
     return static_cast<float>(h_l1_sum / static_cast<double>(model.count * kOutDim));
 }
@@ -540,7 +560,7 @@ void ShEnhancementMLP::release_all() {
     d_h3_buf_.free();
     d_h2_buf_.free();
     d_h1_buf_.free();
-    cached_count_ = 0;
+    act_stride_ = 0;
     initialized_ = false;
 }
 

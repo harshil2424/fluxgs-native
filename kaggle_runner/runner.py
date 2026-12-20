@@ -23,7 +23,7 @@ LDD_LOG = WORK_DIR / "ldd.log"
 GPU_LOG = WORK_DIR / "gpu.log"
 INPUT_ROOT = Path("/kaggle/input")
 SCENE_SUBPATH = os.environ.get("FLUXGS_SCENE_SUBPATH", "db/playroom")
-ITERS = os.environ.get("FLUXGS_ITERS", "15000")
+ITERS = os.environ.get("FLUXGS_ITERS", "8500")
 CUDA_ARCH = os.environ.get("FLUXGS_CUDA_ARCH", "75")
 RELEASE_BUILD = os.environ.get("FLUXGS_RELEASE_BUILD", "0") == "1"
 EXTRA_ARGS = os.environ.get(
