@@ -1394,11 +1394,49 @@ void Rasterizer::ensure_sort_buffers(size_t num_instances) {
     vals_sorted_.allocate(sort_capacity_);
 }
 
+Rasterizer::~Rasterizer() {
+    release_scratch();
+}
+
+void Rasterizer::prefetch_gt_image(const uint8_t* host_rgb_u8, int width, int height) {
+    if (!host_rgb_u8 || width <= 0 || height <= 0) return;
+    const size_t nbytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
+    if (!upload_stream_) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&upload_stream_, cudaStreamNonBlocking));
+    }
+    if (!upload_done_) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&upload_done_, cudaEventDisableTiming));
+    }
+    if (gt_u8_pinned_bytes_ < nbytes) {
+        if (gt_u8_pinned_) {
+            cudaFreeHost(gt_u8_pinned_);
+            gt_u8_pinned_ = nullptr;
+        }
+        CUDA_CHECK(cudaMallocHost(&gt_u8_pinned_, nbytes));
+        gt_u8_pinned_bytes_ = nbytes;
+    }
+    if (gt_u8_prefetch_dev_.size() < nbytes) {
+        gt_u8_prefetch_dev_.allocate(nbytes);
+    }
+    // Wait for any previous async copy out of gt_u8_pinned_ to finish before overwriting.
+    CUDA_CHECK(cudaStreamSynchronize(upload_stream_));
+    std::memcpy(gt_u8_pinned_, host_rgb_u8, nbytes);
+    CUDA_CHECK(cudaMemcpyAsync(
+        gt_u8_prefetch_dev_.data(), gt_u8_pinned_, nbytes,
+        cudaMemcpyHostToDevice, upload_stream_
+    ));
+    CUDA_CHECK(cudaEventRecord(upload_done_, upload_stream_));
+    has_prefetched_ = true;
+    prefetch_w_ = width;
+    prefetch_h_ = height;
+}
+
 StepMetrics Rasterizer::forward_backward(
     GaussianModel& model,
     const CameraView& cam,
     const uint8_t* gt_rgb_u8,
-    float lambda_dssim
+    float lambda_dssim,
+    bool use_prefetched
 ) {
     StepMetrics metrics;
     const size_t n = model.count;
@@ -1412,10 +1450,17 @@ StepMetrics Rasterizer::forward_backward(
     const int grid_y = (cam.height + kTileY - 1) / kTileY;
     const size_t num_tiles = static_cast<size_t>(grid_x) * static_cast<size_t>(grid_y);
 
-    // Upload GT image and unpack uint8 HWC -> float32 CHW on GPU.
-    gt_u8_dev_.upload(gt_rgb_u8, static_cast<size_t>(npix) * 3);
+    // Upload GT image (via async pinned prefetch when available) and unpack to float32 CHW.
+    const uint8_t* d_gt_src = gt_u8_dev_.data();
+    if (use_prefetched && has_prefetched_ && prefetch_w_ == cam.width && prefetch_h_ == cam.height) {
+        CUDA_CHECK(cudaStreamWaitEvent(nullptr, upload_done_, 0));
+        d_gt_src = gt_u8_prefetch_dev_.data();
+        has_prefetched_ = false;
+    } else {
+        gt_u8_dev_.upload(gt_rgb_u8, static_cast<size_t>(npix) * 3);
+    }
     unpack_gt_rgb_kernel<<<(npix + kThreads - 1) / kThreads, kThreads>>>(
-        gt_u8_dev_.data(), gt_rgb_.data(), npix
+        d_gt_src, gt_rgb_.data(), npix
     );
     CUDA_CHECK_LAST();
 
@@ -1967,6 +2012,21 @@ void Rasterizer::release_scratch() {
     keys_unsorted_.free(); keys_sorted_.free();
     vals_unsorted_.free(); vals_sorted_.free();
     sort_capacity_ = 0;
+    if (upload_done_) {
+        cudaEventDestroy(upload_done_);
+        upload_done_ = nullptr;
+    }
+    if (upload_stream_) {
+        cudaStreamDestroy(upload_stream_);
+        upload_stream_ = nullptr;
+    }
+    if (gt_u8_pinned_) {
+        cudaFreeHost(gt_u8_pinned_);
+        gt_u8_pinned_ = nullptr;
+        gt_u8_pinned_bytes_ = 0;
+    }
+    has_prefetched_ = false;
+    gt_u8_prefetch_dev_.free();
     gt_u8_dev_.free(); gt_rgb_.free(); render_rgb_.free(); dL_drgb_.free();
     final_T_.free(); n_contrib_.free();
     ssim_dL_dmu_.free(); ssim_dL_dsig2_.free(); ssim_dL_dsigxy_.free();

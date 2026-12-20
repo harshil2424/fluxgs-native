@@ -1,0 +1,68 @@
+name: Build Multi-RTX Linux Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.0.0-devel-ubuntu24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools (cmake, ninja, g++)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ file binutils
+          cmake --version
+          nvcc --version
+          g++ --version | head -n 1
+
+      - name: Configure (Release, all RTX architectures + PTX fallback)
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          # Default targets in CMakeLists.txt:
+          #   75-real (RTX 20xx / T4), 80-real (A100), 86-real (RTX 30xx),
+          #   89-real (RTX 40xx / L4), 120-real + 120-virtual (RTX 50xx + PTX fallback)
+
+      - name: Build fluxgs
+        run: cmake --build build -j$(nproc)
+
+      - name: Verify strict static linking (ldd)
+        run: |
+          ls -lh build/fluxgs
+          ldd build/fluxgs | tee ldd.log
+          if grep -E "libcudart\.so|libstdc\+\+\.so|libgcc_s\.so|libpython" ldd.log; then
+            echo "ERROR: Forbidden dynamic library dependency detected!"
+            exit 1
+          fi
+          echo "OK: Static linking verified — only glibc/libm/ld-linux required."
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist
+          cp build/fluxgs dist/fluxgs
+          cp README.md dist/README.md || true
+          tar -czf fluxgs-linux-x86_64.tar.gz -C dist .
+          ls -lh fluxgs-linux-x86_64.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fluxgs-linux-x86_64
+          path: |
+            fluxgs-linux-x86_64.tar.gz
+            ldd.log
+
+      - name: Attach to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: fluxgs-linux-x86_64.tar.gz

@@ -21,6 +21,7 @@ INPUT_ROOT = Path("/kaggle/input")
 SCENE_SUBPATH = os.environ.get("FLUXGS_SCENE_SUBPATH", "db/playroom")
 ITERS = os.environ.get("FLUXGS_ITERS", "4000")
 CUDA_ARCH = os.environ.get("FLUXGS_CUDA_ARCH", "75")
+RELEASE_BUILD = os.environ.get("FLUXGS_RELEASE_BUILD", "0") == "1"
 
 
 def run_cmd(cmd, cwd=None, log_path=None, check=True):
@@ -143,9 +144,9 @@ def main():
 
     # Clean out old build log before building
     print("\n=== Configuring & Building ===", flush=True)
+    arch_flag = "" if RELEASE_BUILD else f"-DCMAKE_CUDA_ARCHITECTURES={CUDA_ARCH}"
     build_cmd = (
-        f"cmake -B build -DCMAKE_BUILD_TYPE=Release "
-        f"-DCMAKE_CUDA_ARCHITECTURES={CUDA_ARCH} && "
+        f"cmake -B build -DCMAKE_BUILD_TYPE=Release {arch_flag} && "
         f"cmake --build build -j$(nproc)"
     )
     run_cmd(f"bash -lc '{build_cmd}'", cwd=REPO_DIR, log_path=BUILD_LOG, check=True)

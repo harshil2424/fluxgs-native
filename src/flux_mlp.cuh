@@ -85,11 +85,17 @@ private:
     DeviceBuffer<float> adam_m_;
     DeviceBuffer<float> adam_v_;
 
-    // Cached forward activations for backward pass (layout: [count * dim]).
+    // Cached forward activations for backward pass (coalesced SoA: [dim * stride]).
     DeviceBuffer<float> act_x_;
     DeviceBuffer<float> act_h1_;
     DeviceBuffer<float> act_h2_;
     DeviceBuffer<float> act_h3_;
+
+    // Backward activation gradient buffers (owned here so release_all() frees before context exit).
+    DeviceBuffer<float> d_out_buf_;
+    DeviceBuffer<float> d_h3_buf_;
+    DeviceBuffer<float> d_h2_buf_;
+    DeviceBuffer<float> d_h1_buf_;
 };
 
 } // namespace fluxgs

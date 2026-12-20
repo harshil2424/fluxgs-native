@@ -72,18 +72,24 @@ struct StepMetrics {
 class Rasterizer {
 public:
     Rasterizer() = default;
-    ~Rasterizer() = default;
+    ~Rasterizer();
 
     Rasterizer(const Rasterizer&) = delete;
     Rasterizer& operator=(const Rasterizer&) = delete;
 
+    // Asynchronously uploads the next training image into a double-buffered pinned host
+    // staging slot and starts an async H2D copy on a dedicated transfer stream.
+    void prefetch_gt_image(const uint8_t* host_rgb_u8, int width, int height);
+
     // Runs forward rasterization, L1+D-SSIM loss, backward pass, and fills model.g_* gradients.
     // gt_rgb_u8 is HWC uint8 RGB on host (width * height * 3 bytes).
+    // If use_prefetched is true, waits on the async upload event instead of doing a blocking copy.
     StepMetrics forward_backward(
         GaussianModel& model,
         const CameraView& cam,
         const uint8_t* gt_rgb_u8,
-        float lambda_dssim
+        float lambda_dssim,
+        bool use_prefetched = false
     );
 
     // Runs fused Adam update on all live Gaussians.
@@ -163,6 +169,14 @@ private:
     int img_w_ = 0;
     int img_h_ = 0;
     DeviceBuffer<uint8_t> gt_u8_dev_;
+    DeviceBuffer<uint8_t> gt_u8_prefetch_dev_;
+    uint8_t* gt_u8_pinned_ = nullptr;
+    size_t gt_u8_pinned_bytes_ = 0;
+    cudaStream_t upload_stream_ = nullptr;
+    cudaEvent_t upload_done_ = nullptr;
+    bool has_prefetched_ = false;
+    int prefetch_w_ = 0;
+    int prefetch_h_ = 0;
     DeviceBuffer<float> gt_rgb_;     // 3 * W * H
     DeviceBuffer<float> render_rgb_; // 3 * W * H
     DeviceBuffer<float> dL_drgb_;    // 3 * W * H

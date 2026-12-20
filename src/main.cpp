@@ -48,6 +48,7 @@ struct CliOptions {
     float mlp_lr = 1e-3f;
     bool enable_mlp = true;
     bool export_json = true;
+    bool quiet = false;
     bool white_bg = false;
 };
 
@@ -76,6 +77,7 @@ void print_usage(const char* argv0) {
         "  --mlp-lr <float>             4-layer SH MLP learning rate (default: 0.001)\n"
         "  --no-mlp                     Disable attribute-conditioned SH enhancement MLP\n"
         "  --no-json                    Skip mobile quantized scene.json export\n"
+        "  --quiet                      Print only milestones and final summary\n"
         "  --white-bg                   Use white background instead of black\n"
         "  --help                       Show this message\n",
         argv0
@@ -134,6 +136,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.enable_mlp = false;
         } else if (arg == "--no-json") {
             opts.export_json = false;
+        } else if (arg == "--quiet") {
+            opts.quiet = true;
         } else if (arg == "--white-bg") {
             opts.white_bg = true;
         } else if (arg == "--help" || arg == "-h") {
@@ -159,6 +163,21 @@ double query_used_vram_mb() {
         return 0.0;
     }
     return static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
+}
+
+std::string format_duration(double seconds) {
+    if (!std::isfinite(seconds) || seconds < 0.0) return "--:--";
+    const long total = static_cast<long>(std::llround(seconds));
+    const long h = total / 3600;
+    const long m = (total % 3600) / 60;
+    const long s = total % 60;
+    char buf[32];
+    if (h > 0) {
+        std::snprintf(buf, sizeof(buf), "%ld:%02ld:%02ld", h, m, s);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%02ld:%02ld", m, s);
+    }
+    return std::string(buf);
 }
 
 struct LoadedView {
@@ -273,18 +292,34 @@ int main(int argc, char** argv) {
         std::iota(order.begin(), order.end(), 0);
         size_t cursor = order.size();
 
-        double ema_loss = 0.0;
-        double ema_psnr = 0.0;
-        bool ema_init = false;
-        bool did_opacity_reset = false;
-
-        // 4) Main training loop.
-        for (int iter = 1; iter <= opts.iters; ++iter) {
+        auto next_view_index = [&]() -> size_t {
             if (cursor >= order.size()) {
                 std::shuffle(order.begin(), order.end(), rng);
                 cursor = 0;
             }
-            const LoadedView& view = views[order[cursor++]];
+            return order[cursor++];
+        };
+
+        double ema_loss = 0.0;
+        double ema_psnr = 0.0;
+        double peak_vram_mb = query_used_vram_mb();
+        bool ema_init = false;
+        bool did_opacity_reset = false;
+
+        // Prefetch first training image asynchronously on pinned host staging buffer.
+        size_t cur_vid = next_view_index();
+        rasterizer.prefetch_gt_image(
+            views[cur_vid].image.pixels.data(),
+            views[cur_vid].image.width,
+            views[cur_vid].image.height
+        );
+
+        const auto t_train_start = std::chrono::steady_clock::now();
+
+        // 4) Main training loop.
+        for (int iter = 1; iter <= opts.iters; ++iter) {
+            const LoadedView& view = views[cur_vid];
+            const size_t next_vid = (iter < opts.iters) ? next_view_index() : cur_vid;
 
             // Progressive SH degree ramp: reach SH3 well before Flux-GS step-3000 MC aggregation.
             const int sh_ramp_step = (opts.mc_iter > 0) ? std::max(250, opts.mc_iter / 4) : 1000;
@@ -297,16 +332,32 @@ int main(int argc, char** argv) {
                 sh_mlp.forward_to_effective(model, eff_dc_r, eff_dc_g, eff_dc_b, eff_l1);
                 swap_effective_sh();
                 m = rasterizer.forward_backward(
-                    model, view.cam, view.image.pixels.data(), hp.lambda_dssim
+                    model, view.cam, view.image.pixels.data(), hp.lambda_dssim, /*use_prefetched=*/true
                 );
                 swap_effective_sh();
+                // Overlap next image H2D transfer with MLP backward + Adam step.
+                if (iter < opts.iters) {
+                    rasterizer.prefetch_gt_image(
+                        views[next_vid].image.pixels.data(),
+                        views[next_vid].image.width,
+                        views[next_vid].image.height
+                    );
+                }
                 sh_mlp.backward_and_step(model, ++mlp_step, opts.mlp_lr);
             } else {
                 m = rasterizer.forward_backward(
-                    model, view.cam, view.image.pixels.data(), hp.lambda_dssim
+                    model, view.cam, view.image.pixels.data(), hp.lambda_dssim, /*use_prefetched=*/true
                 );
+                if (iter < opts.iters) {
+                    rasterizer.prefetch_gt_image(
+                        views[next_vid].image.pixels.data(),
+                        views[next_vid].image.width,
+                        views[next_vid].image.height
+                    );
+                }
             }
             rasterizer.adam_step(model, iter, hp);
+            cur_vid = next_vid;
 
             if (!ema_init) {
                 ema_loss = m.total_loss;
@@ -413,23 +464,32 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             }
 
-            if (iter == 1 || iter % opts.log_every == 0 || iter == opts.iters) {
-                const double elapsed = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - t_start
+            const double cur_vram_mb = query_used_vram_mb();
+            if (cur_vram_mb > peak_vram_mb) peak_vram_mb = cur_vram_mb;
+
+            if (!opts.quiet && (iter == 1 || iter % opts.log_every == 0 || iter == opts.iters)) {
+                const double train_sec = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_train_start
                 ).count();
-                const double it_per_s = static_cast<double>(iter) / std::max(elapsed, 1e-6);
+                const double it_per_s = static_cast<double>(iter) / std::max(train_sec, 1e-6);
+                const double eta_sec = (iter < opts.iters && it_per_s > 0.0)
+                    ? static_cast<double>(opts.iters - iter) / it_per_s
+                    : 0.0;
                 std::printf(
-                    "[%5d/%d] loss=%.4f (l1=%.4f ssim=%.4f) psnr=%.2fdB ema_psnr=%.2fdB n=%zu sh=%d rend=%u vram=%.1fMB %.1fit/s %.1fs\n",
+                    "[%5d/%d] loss=%.4f (l1=%.4f ssim=%.4f) psnr=%.2fdB ema=%.2fdB n=%zu sh=%d vram=%.0fMB %.1fit/s eta=%s\n",
                     iter, opts.iters,
                     m.total_loss, m.l1_loss, m.ssim_loss, m.psnr, ema_psnr,
-                    model.count, model.active_sh_degree, m.num_rendered,
-                    query_used_vram_mb(), it_per_s, elapsed
+                    model.count, model.active_sh_degree,
+                    cur_vram_mb, it_per_s, format_duration(eta_sec).c_str()
                 );
                 std::fflush(stdout);
             }
         }
 
         CUDA_CHECK(cudaDeviceSynchronize());
+        const double train_total_sec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_train_start
+        ).count();
 
         // 5) Statically bake 4-layer SH enhancement MLP into SH0+SH1 before export.
         bool mlp_baked = false;
@@ -455,9 +515,12 @@ int main(int argc, char** argv) {
         const double total_sec = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_start
         ).count();
+        const double avg_it_s = static_cast<double>(opts.iters) / std::max(train_total_sec, 1e-6);
         std::printf(
-            "[fluxgs] Done in %.2fs | final ema_loss=%.4f ema_psnr=%.2fdB | gaussians=%zu\n",
-            total_sec, ema_loss, ema_psnr, model.count
+            "[fluxgs] Done in %s (train=%s, %.1fit/s) | peak_vram=%.1fMB | ema_loss=%.4f ema_psnr=%.2fdB | gaussians=%zu\n",
+            format_duration(total_sec).c_str(),
+            format_duration(train_total_sec).c_str(),
+            avg_it_s, peak_vram_mb, ema_loss, ema_psnr, model.count
         );
         return 0;
     } catch (const std::exception& e) {
