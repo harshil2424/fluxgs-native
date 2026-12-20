@@ -5,6 +5,9 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_URL = os.environ.get(
@@ -17,11 +20,16 @@ OUT_DIR = WORK_DIR / "out"
 BUILD_LOG = WORK_DIR / "build.log"
 RUN_LOG = WORK_DIR / "run.log"
 LDD_LOG = WORK_DIR / "ldd.log"
+GPU_LOG = WORK_DIR / "gpu.log"
 INPUT_ROOT = Path("/kaggle/input")
 SCENE_SUBPATH = os.environ.get("FLUXGS_SCENE_SUBPATH", "db/playroom")
-ITERS = os.environ.get("FLUXGS_ITERS", "4000")
+ITERS = os.environ.get("FLUXGS_ITERS", "15000")
 CUDA_ARCH = os.environ.get("FLUXGS_CUDA_ARCH", "75")
 RELEASE_BUILD = os.environ.get("FLUXGS_RELEASE_BUILD", "0") == "1"
+EXTRA_ARGS = os.environ.get(
+    "FLUXGS_EXTRA_ARGS",
+    "--dense 0.003 --densify-every 250 --imp-quantile 0.35 --mc-iter 7000 --log-every 500",
+)
 
 
 def run_cmd(cmd, cwd=None, log_path=None, check=True):
@@ -182,11 +190,37 @@ def main():
         shutil.rmtree(OUT_DIR)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    print("\n=== Running Smoke Test ===", flush=True)
-    smoke_cmd = (
-        f"{binary} --input \"{scene_dir}\" --output \"{OUT_DIR}\" --iters {ITERS}"
-    )
-    run_cmd(smoke_cmd, cwd=WORK_DIR, log_path=RUN_LOG, check=True)
+    print("\n=== Running Training ===", flush=True)
+    stop_gpu = threading.Event()
+
+    def gpu_monitor():
+        with open(GPU_LOG, "w", encoding="utf-8") as gf:
+            gf.write("utc_time,gpu_idx,util_pct,mem_used_mib,mem_total_mib,temp_c,power_w\n")
+            gf.flush()
+            while not stop_gpu.is_set():
+                ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+                res = subprocess.run(
+                    "nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits",
+                    shell=True, text=True, capture_output=True
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    for line in res.stdout.strip().splitlines():
+                        row = f"{ts},{line.strip()}"
+                        gf.write(row + "\n")
+                        print(f"[gpu] {row}", flush=True)
+                    gf.flush()
+                stop_gpu.wait(30.0)
+
+    mon = threading.Thread(target=gpu_monitor, daemon=True)
+    mon.start()
+    try:
+        train_cmd = (
+            f'{binary} --input "{scene_dir}" --output "{OUT_DIR}" --iters {ITERS} {EXTRA_ARGS}'
+        )
+        run_cmd(train_cmd, cwd=WORK_DIR, log_path=RUN_LOG, check=True)
+    finally:
+        stop_gpu.set()
+        mon.join(timeout=5.0)
 
     print("\n=== Output Files ===", flush=True)
     run_cmd(f"ls -lh {OUT_DIR}", check=False)

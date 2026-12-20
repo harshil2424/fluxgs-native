@@ -36,6 +36,7 @@ struct CliOptions {
     int opacity_reset_every = 3000;
     int max_gaussians = 1000000;
     float grad_threshold = 0.0002f;
+    float percent_dense = 0.01f;
     float min_opacity = 0.005f;
     float lambda_dssim = 0.2f;
     // Flux-GS parameters
@@ -68,6 +69,7 @@ void print_usage(const char* argv0) {
         "  --opacity-reset-every <int>  Opacity reset interval (default: 3000)\n"
         "  --max-gaussians <int>        Max Gaussian primitive cap (default: 1000000)\n"
         "  --grad-thresh <float>        Densify NDC grad threshold (default: 0.0002)\n"
+        "  --dense <float>              Clone/split scale threshold ratio (default: 0.01)\n"
         "  --mc-iter <int>              Flux-GS SH3->SH1 aggregation iter, 0=off (default: 3000)\n"
         "  --mc-samples <int>           Monte Carlo spherical samples (default: 2048)\n"
         "  --flux-views <int>           Stratified views for Flux-GS scoring, 0=vanilla (default: 6)\n"
@@ -118,6 +120,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.max_gaussians = std::max(1000, std::atoi(need_val("--max-gaussians")));
         } else if (arg == "--grad-thresh") {
             opts.grad_threshold = std::strtof(need_val("--grad-thresh"), nullptr);
+        } else if (arg == "--dense") {
+            opts.percent_dense = std::strtof(need_val("--dense"), nullptr);
         } else if (arg == "--mc-iter") {
             opts.mc_iter = std::atoi(need_val("--mc-iter"));
         } else if (arg == "--mc-samples") {
@@ -271,6 +275,7 @@ int main(int argc, char** argv) {
         hp.scene_radius = scene.scene_radius;
         hp.lambda_dssim = opts.lambda_dssim;
         hp.grad_threshold = opts.grad_threshold;
+        hp.percent_dense = opts.percent_dense;
         hp.min_opacity = opts.min_opacity;
         hp.max_gaussians = static_cast<size_t>(opts.max_gaussians);
 
