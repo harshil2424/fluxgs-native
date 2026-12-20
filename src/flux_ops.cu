@@ -513,24 +513,36 @@ size_t compact_model_per_array(
     }
     const size_t split_bytes = split_px.bytes() + split_py.bytes() + split_pz.bytes();
 
-    // Single reusable scalar temp buffer (new_cap floats).
+    // Single reusable scalar temp buffer (only allocated when !need_grow).
     DeviceBuffer<float> tmp;
-    tmp.allocate(new_cap);
-    peak_extra = std::max(peak_extra, idx_bytes + split_bytes + tmp.bytes());
+    if (!need_grow) {
+        tmp.allocate(new_count);
+    }
+    peak_extra = std::max(peak_extra, idx_bytes + split_bytes + (need_grow ? new_cap * sizeof(float) : tmp.bytes()));
 
     const uint32_t blocks = static_cast<uint32_t>((new_count + kThreads - 1) / kThreads);
     auto compact_one = [&](DeviceBuffer<float>& buf, const float* split_ov, float split_delta, bool is_moment) {
-        compact_scalar_array_kernel<<<blocks, kThreads>>>(
-            buf.data(), tmp.data(),
-            d_keep.data(), num_keep,
-            d_clone.data(), num_clone,
-            d_split.data(), num_split,
-            split_ov, split_delta, is_moment
-        );
-        CUDA_CHECK_LAST();
         if (need_grow) {
-            std::swap(buf, tmp);
+            DeviceBuffer<float> next_buf;
+            next_buf.allocate(new_cap);
+            compact_scalar_array_kernel<<<blocks, kThreads>>>(
+                buf.data(), next_buf.data(),
+                d_keep.data(), num_keep,
+                d_clone.data(), num_clone,
+                d_split.data(), num_split,
+                split_ov, split_delta, is_moment
+            );
+            CUDA_CHECK_LAST();
+            buf = std::move(next_buf);
         } else {
+            compact_scalar_array_kernel<<<blocks, kThreads>>>(
+                buf.data(), tmp.data(),
+                d_keep.data(), num_keep,
+                d_clone.data(), num_clone,
+                d_split.data(), num_split,
+                split_ov, split_delta, is_moment
+            );
+            CUDA_CHECK_LAST();
             CUDA_CHECK(cudaMemcpy(buf.data(), tmp.data(), new_count * sizeof(float), cudaMemcpyDeviceToDevice));
         }
     };
