@@ -1,0 +1,86 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(fluxgs-native
+    VERSION 0.1.0
+    DESCRIPTION "Standalone single-binary Flux-GS trainer (C++20 + CUDA)"
+    LANGUAGES CXX CUDA
+)
+
+# --- Standards ---
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_EXTENSIONS OFF)
+
+# --- Strict Static CUDA Runtime ---
+set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+find_package(CUDAToolkit REQUIRED)
+
+# --- GPU Architectures ---
+# Dev/test on Kaggle T4: pass -DCMAKE_CUDA_ARCHITECTURES=75
+# Release: 75;80;86;89 (+ 120 when CUDA >= 12.8) + PTX fallback
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    set(FLUXGS_ARCHES "75-real;80-real;86-real;89-real;89-virtual")
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+        list(APPEND FLUXGS_ARCHES "120-real" "120-virtual")
+    endif()
+    set(CMAKE_CUDA_ARCHITECTURES "${FLUXGS_ARCHES}" CACHE STRING "Target CUDA architectures" FORCE)
+endif()
+
+message(STATUS "Flux-GS target CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
+message(STATUS "CUDA compiler version: ${CMAKE_CUDA_COMPILER_VERSION}")
+message(STATUS "CUDA runtime library: ${CMAKE_CUDA_RUNTIME_LIBRARY}")
+
+# --- Sources ---
+set(FLUXGS_SOURCES
+    src/main.cpp
+    src/colmap_reader.cpp
+    src/rasterizer.cu
+    src/exporter.cpp
+)
+
+# Phase 2 will add src/flux_ops.cu
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/flux_ops.cu")
+    list(APPEND FLUXGS_SOURCES src/flux_ops.cu)
+endif()
+
+add_executable(fluxgs ${FLUXGS_SOURCES})
+
+target_include_directories(fluxgs PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/glm"
+    ${CUDAToolkit_INCLUDE_DIRS}
+)
+
+# --- Compiler Flags ---
+target_compile_options(fluxgs PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:-O3 -DNDEBUG>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:-O0 -g>
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-O3 -DNDEBUG>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-O0 -g -G>
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wno-unused-parameter>
+)
+
+# --- Strict Static Linking (Linux) ---
+if(UNIX AND NOT APPLE)
+    target_link_options(fluxgs PRIVATE
+        -static-libstdc++
+        -static-libgcc
+    )
+    target_link_libraries(fluxgs PRIVATE
+        pthread
+        dl
+        rt
+    )
+endif()
+
+# Ensure CUDA separable compilation is off (faster builds, cleaner single-binary linking)
+set_target_properties(fluxgs PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    CUDA_RESOLVE_DEVICE_SYMBOLS OFF
+)

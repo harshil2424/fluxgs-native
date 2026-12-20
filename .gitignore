@@ -1,0 +1,20 @@
+# Build outputs
+build/
+build-*/
+out/
+kaggle_logs/
+*.log
+
+# Third-party binaries / caches
+.cache/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Credentials (never commit!)
+kaggle.json
+.env
+*.token
