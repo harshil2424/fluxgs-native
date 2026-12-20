@@ -374,7 +374,7 @@
     }
     const base = 4 + jsonLen;
     const n = meta.num_gaussians;
-    const getU16 = (desc) => new Uint16Array(arrayBuffer, base + desc.offset, desc.length / 2);
+    const getU16 = (desc) => new Uint16Array(arrayBuffer.slice(base + desc.offset, base + desc.offset + desc.length));
     const getU8  = (desc) => new Uint8Array(arrayBuffer, base + desc.offset, desc.length);
 
     const qxyz = getU16(meta.xyz);
