@@ -190,42 +190,58 @@ def main():
         shutil.rmtree(OUT_DIR)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    print("\n=== Running Phase B Verification Suite ===", flush=True)
-    phase_b_dir = WORK_DIR / "phase_b_tests"
-    if phase_b_dir.exists():
-        shutil.rmtree(phase_b_dir)
-    phase_b_dir.mkdir(parents=True, exist_ok=True)
+    print("\n=== Running Phase C Verification Suite ===", flush=True)
+    phase_c_dir = WORK_DIR / "phase_c_tests"
+    if phase_c_dir.exists():
+        shutil.rmtree(phase_c_dir)
+    phase_c_dir.mkdir(parents=True, exist_ok=True)
 
-    # Test 1: Static libjpeg-turbo decode + baseline regression
-    print("\n--- [Test 1/2] Baseline + libjpeg-turbo decode (--preset compact --iters 600) ---", flush=True)
-    t1_out = phase_b_dir / "t1_baseline"
+    # Check ffmpeg availability and build a synthetic 2s video with alternating sharp and blurred frames
+    run_cmd("ffmpeg -version | head -n 1", check=False)
+    frames_in = phase_c_dir / "src_frames"
+    frames_in.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            sys.executable, "-c",
+            "from PIL import Image, ImageDraw, ImageFilter; import pathlib, sys; "
+            "out = pathlib.Path(sys.argv[1]); "
+            "for i in range(60): "
+            "  im = Image.new('RGB', (320, 240), (30, 30, 30)); "
+            "  d = ImageDraw.Draw(im); "
+            "  shift = (i // 20) * 35; "
+            "  for y in range(0, 240, 16): "
+            "    for x in range(0, 320, 16): "
+            "      if ((x + y + shift) // 16) % 2 == 0: "
+            "        d.rectangle([x, y, x+15, y+15], fill=(230, 230, 230)); "
+            "  if i % 20 != 10: im = im.filter(ImageFilter.GaussianBlur(radius=4)); "
+            "  im.save(out / f'f_{i:04d}.png')",
+            str(frames_in),
+        ],
+        check=True,
+    )
+    synth_mp4 = phase_c_dir / "test_sharp_blur.mp4"
     run_cmd(
-        f'{binary} --input "{scene_dir}" --output "{t1_out}" --preset compact --iters 600 --log-every 200 --no-json',
-        cwd=WORK_DIR,
-        log_path=phase_b_dir / "t1_baseline.log",
+        f'ffmpeg -y -v error -framerate 30 -i "{frames_in}/f_%04d.png" -c:v libx264 -pix_fmt yuv420p "{synth_mp4}"',
         check=True,
     )
 
-    # Test 2: Per-view exposure / white-balance correction
-    print("\n--- [Test 2/2] --exposure-wb (--preset compact --iters 600 --exposure-wb) ---", flush=True)
-    t2_out = phase_b_dir / "t2_exposure_wb"
+    extract_out = phase_c_dir / "extracted_frames"
     run_cmd(
-        f'{binary} --input "{scene_dir}" --output "{t2_out}" --preset compact --iters 600 --exposure-wb --log-every 200 --no-json',
+        f'{binary} extract "{synth_mp4}" -o "{extract_out}" -s 20 --adaptive --dup-thresh 1.0',
         cwd=WORK_DIR,
-        log_path=phase_b_dir / "t2_exposure_wb.log",
+        log_path=phase_c_dir / "t1_extract.log",
         check=True,
     )
+    extracted = sorted(extract_out.glob("frame_*.png"))
+    print(f"PASS [Phase C]: Extracted {len(extracted)} frames -> {[p.name for p in extracted]}", flush=True)
+    if len(extracted) == 0:
+        raise RuntimeError("fluxgs extract produced 0 frames!")
 
-    print("\n=== Phase B Summary ===", flush=True)
-    for name in ("t1_baseline.log", "t2_exposure_wb.log"):
-        lines = (phase_b_dir / name).read_text(encoding="utf-8", errors="replace").strip().splitlines()
-        print(f"--- {name} (key lines) ---", flush=True)
-        for line in lines:
-            if any(k in line for k in ("decoder=", "Exposure/WB", "exposure-wb", "Done in", "600/600")):
-                print(line, flush=True)
+    print("\n=== Phase C Summary ===", flush=True)
+    print((phase_c_dir / "t1_extract.log").read_text(encoding="utf-8", errors="replace"), flush=True)
 
     print("\n=== Output Files ===", flush=True)
-    run_cmd(f"ls -lh {phase_b_dir}", check=False)
+    run_cmd(f"ls -lh {phase_c_dir} {extract_out}", check=False)
 
 
 if __name__ == "__main__":

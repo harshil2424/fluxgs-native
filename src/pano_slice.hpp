@@ -1,6 +1,18 @@
 #pragma once
 
+#include <cstdint>
+#include <filesystem>
+
 namespace fluxgs {
+
+// Minimal zero-dependency uncompressed PNG writer (channels = 1 or 3).
+void write_png_raw(
+    const std::filesystem::path& path,
+    int w,
+    int h,
+    int channels,
+    const uint8_t* data
+);
 
 // Runs the `fluxgs slice` subcommand:
 // Converts 2:1 equirectangular panoramas (+ optional matching masks) into a

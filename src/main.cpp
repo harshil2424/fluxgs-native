@@ -21,6 +21,7 @@
 #include "gaussians.cuh"
 #include "pano_slice.hpp"
 #include "rasterizer.cuh"
+#include "video_extract.hpp"
 
 namespace {
 
@@ -94,6 +95,7 @@ void print_usage(const char* argv0) {
     std::printf(
         "Usage: %s [slice <args> | --input <colmap_scene_dir> --output <out_dir> [options]]\n"
         "\nSubcommands:\n"
+        "  extract                      Adaptive sharpness-based video frame extraction (uses ffmpeg)\n"
         "  slice                        Slice 2:1 equirectangular images (+ masks) into 6-cam tilted-cube rig\n"
         "\nOptions:\n"
         "  --input <path>               COLMAP scene directory (images/ + sparse/0/*.bin)\n"
@@ -279,6 +281,9 @@ float parse_tier_distraction(const std::string& tier) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc >= 2 && std::strcmp(argv[1], "extract") == 0) {
+            return fluxgs::run_extract_command(argc, argv);
+        }
         if (argc >= 2 && std::strcmp(argv[1], "slice") == 0) {
             return fluxgs::run_slice_command(argc, argv);
         }

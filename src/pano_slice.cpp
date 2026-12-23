@@ -63,6 +63,8 @@ void write_png_chunk(std::ofstream& f, const char type[4], const std::vector<uin
     f.write(reinterpret_cast<const char*>(crc_b.data()), 4);
 }
 
+} // namespace
+
 // Minimal zero-dependency uncompressed (zlib-stored) PNG writer (channels = 1 or 3).
 void write_png_raw(const std::filesystem::path& path, int w, int h, int channels, const uint8_t* data) {
     std::ofstream f(path, std::ios::binary);
@@ -117,6 +119,8 @@ void write_png_raw(const std::filesystem::path& path, int w, int h, int channels
     write_png_chunk(f, "IDAT", zdata);
     write_png_chunk(f, "IEND", {});
 }
+
+namespace {
 
 bool is_image_ext(const std::filesystem::path& p) {
     const std::string ext = p.extension().string();
