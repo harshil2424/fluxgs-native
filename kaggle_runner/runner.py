@@ -200,25 +200,19 @@ def main():
     run_cmd("ffmpeg -version | head -n 1", check=False)
     frames_in = phase_c_dir / "src_frames"
     frames_in.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            sys.executable, "-c",
-            "from PIL import Image, ImageDraw, ImageFilter; import pathlib, sys; "
-            "out = pathlib.Path(sys.argv[1]); "
-            "for i in range(60): "
-            "  im = Image.new('RGB', (320, 240), (30, 30, 30)); "
-            "  d = ImageDraw.Draw(im); "
-            "  shift = (i // 20) * 35; "
-            "  for y in range(0, 240, 16): "
-            "    for x in range(0, 320, 16): "
-            "      if ((x + y + shift) // 16) % 2 == 0: "
-            "        d.rectangle([x, y, x+15, y+15], fill=(230, 230, 230)); "
-            "  if i % 20 != 10: im = im.filter(ImageFilter.GaussianBlur(radius=4)); "
-            "  im.save(out / f'f_{i:04d}.png')",
-            str(frames_in),
-        ],
-        check=True,
-    )
+    from PIL import Image, ImageDraw, ImageFilter
+
+    for i in range(60):
+        im = Image.new("RGB", (320, 240), (30, 30, 30))
+        d = ImageDraw.Draw(im)
+        shift = (i // 20) * 35
+        for y in range(0, 240, 16):
+            for x in range(0, 320, 16):
+                if ((x + y + shift) // 16) % 2 == 0:
+                    d.rectangle([x, y, x + 15, y + 15], fill=(230, 230, 230))
+        if i % 20 != 10:
+            im = im.filter(ImageFilter.GaussianBlur(radius=4))
+        im.save(frames_in / f"f_{i:04d}.png")
     synth_mp4 = phase_c_dir / "test_sharp_blur.mp4"
     run_cmd(
         f'ffmpeg -y -v error -framerate 30 -i "{frames_in}/f_%04d.png" -c:v libx264 -pix_fmt yuv420p "{synth_mp4}"',
