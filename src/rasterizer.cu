@@ -541,6 +541,8 @@ __global__ void l1_ssim_forward_kernel(
     float lambda_dssim,
     const float* __restrict__ pred,
     const float* __restrict__ target,
+    const uint8_t* __restrict__ mask,
+    float distraction_beta,
     float* __restrict__ dL_dpred,
     float* __restrict__ dL_dmu,
     float* __restrict__ dL_dsig2,
@@ -583,16 +585,23 @@ __global__ void l1_ssim_forward_kernel(
         __syncthreads();
 
         if (px < width && py < height) {
-            const int pix = ch * num_pixels + py * width + px;
+            const int pix2d = py * width + px;
+            const float m = mask ? (static_cast<float>(mask[pix2d]) * (1.0f / 255.0f)) : 1.0f;
+            const int pix = ch * num_pixels + pix2d;
             const float x0 = s_x[ty + kSSIMRadius][tx + kSSIMRadius];
             const float y0 = s_y[ty + kSSIMRadius][tx + kSSIMRadius];
             const float diff = x0 - y0;
-            local_l1 += fabs(static_cast<double>(diff));
-            local_mse += static_cast<double>(diff * diff);
+            const float abs_diff = fabsf(diff);
+            // Spirula-style distraction robustness: smoothly downweight large transient outlier residuals.
+            const float rob_w = (distraction_beta > 0.0f) ? (1.0f / (1.0f + distraction_beta * abs_diff)) : 1.0f;
+            const float w_pix = m * rob_w;
 
-            // L1 gradient (subgradient 0 at diff == 0).
+            local_l1 += static_cast<double>(abs_diff * w_pix);
+            local_mse += static_cast<double>(diff * diff * m);
+
+            // L1 gradient (subgradient 0 at diff == 0), weighted by mask * robustness.
             const float sign = (diff > 0.0f) ? 1.0f : ((diff < 0.0f) ? -1.0f : 0.0f);
-            dL_dpred[pix] = (1.0f - lambda_dssim) * sign * inv_n;
+            dL_dpred[pix] = (1.0f - lambda_dssim) * sign * inv_n * w_pix;
 
             float mu_x = 0.0f, mu_y = 0.0f;
             float e_x2 = 0.0f, e_y2 = 0.0f, e_xy = 0.0f;
@@ -622,8 +631,8 @@ __global__ void l1_ssim_forward_kernel(
             const float ssim_val = (A * B) / CD;
             local_ssim += static_cast<double>(ssim_val);
 
-            // d(loss)/d(ssim) = -lambda_dssim * inv_n
-            const float g = -lambda_dssim * inv_n;
+            // d(loss)/d(ssim) = -lambda_dssim * inv_n * mask * rob_w
+            const float g = -lambda_dssim * inv_n * w_pix;
             const float dssim_dA = B / CD;
             const float dssim_dB = A / CD;
             const float dssim_dC = -(A * B) / (C * CD);
@@ -1305,7 +1314,9 @@ StepMetrics Rasterizer::forward_backward(
     const CameraView& cam,
     const uint8_t* gt_rgb_u8,
     float lambda_dssim,
-    bool use_prefetched
+    bool use_prefetched,
+    const uint8_t* gt_mask_u8,
+    float distraction_beta
 ) {
     StepMetrics metrics;
     const size_t n = model.count;
@@ -1430,9 +1441,19 @@ StepMetrics Rasterizer::forward_backward(
     CUDA_CHECK_LAST();
 
     // 6) L1 + D-SSIM loss forward & backward.
+    const uint8_t* mask_ptr = nullptr;
+    if (gt_mask_u8 != nullptr) {
+        const size_t mask_bytes = static_cast<size_t>(cam.width) * static_cast<size_t>(cam.height);
+        if (gt_mask_dev_.size() < mask_bytes) {
+            gt_mask_dev_.allocate(mask_bytes);
+        }
+        gt_mask_dev_.upload(gt_mask_u8, mask_bytes);
+        mask_ptr = gt_mask_dev_.data();
+    }
     l1_ssim_forward_kernel<<<grid_tile, block_tile>>>(
         cam.width, cam.height, lambda_dssim,
         render_rgb_.data(), gt_rgb_.data(),
+        mask_ptr, distraction_beta,
         dL_drgb_.data(), ssim_dL_dmu_.data(), ssim_dL_dsig2_.data(), ssim_dL_dsigxy_.data(),
         loss_accum_.data()
     );

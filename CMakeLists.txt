@@ -38,6 +38,7 @@ message(STATUS "CUDA runtime library: ${CMAKE_CUDA_RUNTIME_LIBRARY}")
 set(FLUXGS_SOURCES
     src/main.cpp
     src/colmap_reader.cpp
+    src/pano_slice.cpp
     src/rasterizer.cu
     src/exporter.cpp
 )

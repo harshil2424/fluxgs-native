@@ -19,6 +19,7 @@
 #include "flux_mlp.cuh"
 #include "flux_ops.cuh"
 #include "gaussians.cuh"
+#include "pano_slice.hpp"
 #include "rasterizer.cuh"
 
 namespace {
@@ -26,6 +27,10 @@ namespace {
 struct CliOptions {
     std::string input_dir;
     std::string output_dir;
+    std::string masks_dir;
+    std::string preset = "default";
+    std::string floater_suppression = "none";
+    std::string distraction_robustness = "none";
     int iters = 30000;
     int max_res = 1280;
     uint32_t seed = 42;
@@ -53,12 +58,47 @@ struct CliOptions {
     bool white_bg = false;
 };
 
+void apply_preset(const std::string& preset, CliOptions& opts) {
+    if (preset == "default" || preset.empty()) {
+        return;
+    } else if (preset == "compact") {
+        opts.iters = 4000;
+        opts.percent_dense = 0.01f;
+        opts.densify_every = 500;
+        opts.imp_quantile = 0.6f;
+        opts.prune_quantile = 0.1f;
+        opts.mc_iter = 3000;
+    } else if (preset == "balanced") {
+        opts.iters = 15000;
+        opts.percent_dense = 0.004f;
+        opts.densify_every = 350;
+        opts.imp_quantile = 0.5f;
+        opts.prune_quantile = 0.08f;
+        opts.mc_iter = 7000;
+    } else if (preset == "quality") {
+        opts.iters = 15000;
+        opts.percent_dense = 0.003f;
+        opts.densify_every = 250;
+        opts.imp_quantile = 0.35f;
+        opts.prune_quantile = 0.05f;
+        opts.mc_iter = 7000;
+    } else {
+        throw std::runtime_error("Unknown --preset value: " + preset + " (expected compact|balanced|quality)");
+    }
+}
+
 void print_usage(const char* argv0) {
     std::printf(
-        "Usage: %s --input <colmap_scene_dir> --output <out_dir> [options]\n"
+        "Usage: %s [slice <args> | --input <colmap_scene_dir> --output <out_dir> [options]]\n"
+        "\nSubcommands:\n"
+        "  slice                        Slice 2:1 equirectangular images (+ masks) into 6-cam tilted-cube rig\n"
         "\nOptions:\n"
         "  --input <path>               COLMAP scene directory (images/ + sparse/0/*.bin)\n"
         "  --output <path>              Output directory for scene.ply (and scene.json in Phase 3)\n"
+        "  --masks <path>               Optional grayscale mask directory (white=keep, black=ignore)\n"
+        "  --preset <name>              Training preset: compact | balanced | quality\n"
+        "  --floater-suppression <lvl>  Floater suppression: none | mild | moderate | strong (default: none)\n"
+        "  --distraction-robustness <l> Robust loss for moving objects: none | mild | moderate | strong (default: none)\n"
         "  --iters <int>                Training iterations (default: 30000)\n"
         "  --max-res <int>              Max image dimension, 0 = native (default: 1280)\n"
         "  --seed <uint>                RNG seed (default: 42)\n"
@@ -87,6 +127,15 @@ void print_usage(const char* argv0) {
 }
 
 bool parse_args(int argc, char** argv, CliOptions& opts) {
+    // First pass: apply --preset so explicit CLI flags always override preset defaults regardless of order.
+    for (int i = 1; i < argc - 1; ++i) {
+        if (std::strcmp(argv[i], "--preset") == 0) {
+            opts.preset = argv[i + 1];
+            apply_preset(opts.preset, opts);
+            break;
+        }
+    }
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto need_val = [&](const char* name) -> const char* {
@@ -100,6 +149,14 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.input_dir = need_val("--input");
         } else if (arg == "--output" || arg == "-o") {
             opts.output_dir = need_val("--output");
+        } else if (arg == "--masks") {
+            opts.masks_dir = need_val("--masks");
+        } else if (arg == "--preset") {
+            (void)need_val("--preset"); // Already applied in first pass
+        } else if (arg == "--floater-suppression") {
+            opts.floater_suppression = need_val("--floater-suppression");
+        } else if (arg == "--distraction-robustness") {
+            opts.distraction_robustness = need_val("--distraction-robustness");
         } else if (arg == "--iters") {
             opts.iters = std::atoi(need_val("--iters"));
         } else if (arg == "--max-res") {
@@ -187,12 +244,33 @@ std::string format_duration(double seconds) {
 struct LoadedView {
     fluxgs::CameraView cam;
     fluxgs::ImageRGB image;
+    fluxgs::ImageMask mask;
 };
+
+float parse_tier_floater(const std::string& tier) {
+    if (tier == "none" || tier.empty()) return 0.0f;
+    if (tier == "mild") return 0.0005f;
+    if (tier == "moderate") return 0.0015f;
+    if (tier == "strong") return 0.003f;
+    throw std::runtime_error("Unknown --floater-suppression value: " + tier + " (expected none|mild|moderate|strong)");
+}
+
+float parse_tier_distraction(const std::string& tier) {
+    if (tier == "none" || tier.empty()) return 0.0f;
+    if (tier == "mild") return 2.0f;
+    if (tier == "moderate") return 5.0f;
+    if (tier == "strong") return 10.0f;
+    throw std::runtime_error("Unknown --distraction-robustness value: " + tier + " (expected none|mild|moderate|strong)");
+}
 
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        if (argc >= 2 && std::strcmp(argv[1], "slice") == 0) {
+            return fluxgs::run_slice_command(argc, argv);
+        }
+
         CliOptions opts;
         if (!parse_args(argc, argv, opts)) {
             return 0;
@@ -230,19 +308,26 @@ int main(int argc, char** argv) {
         std::vector<LoadedView> views;
         views.reserve(scene.images.size());
         size_t total_img_bytes = 0;
+        size_t masks_loaded = 0;
         for (const auto& img_meta : scene.images) {
             const auto& base_cam = scene.cameras.at(img_meta.camera_id);
             fluxgs::ImageRGB rgb = fluxgs::load_image_rgb(img_meta.full_path, opts.max_res);
+            fluxgs::ImageMask mask = fluxgs::load_image_mask(opts.masks_dir, img_meta.name, rgb.width, rgb.height);
+            if (!mask.pixels.empty()) {
+                ++masks_loaded;
+            }
             const fluxgs::ColmapCamera scaled_cam = fluxgs::scale_camera_to_size(base_cam, rgb.width, rgb.height);
-            total_img_bytes += rgb.pixels.size();
-            views.push_back(LoadedView{fluxgs::make_camera_view(scaled_cam, img_meta, bg), std::move(rgb)});
+            total_img_bytes += rgb.pixels.size() + mask.pixels.size();
+            views.push_back(LoadedView{fluxgs::make_camera_view(scaled_cam, img_meta, bg), std::move(rgb), std::move(mask)});
         }
         std::printf(
-            "[data] Preloaded %zu views (%.1f MB host RAM) | sample res=%dx%d\n",
+            "[data] Preloaded %zu views (%.1f MB host RAM) | sample res=%dx%d | masks=%zu/%zu\n",
             views.size(),
             static_cast<double>(total_img_bytes) / (1024.0 * 1024.0),
             views[0].image.width,
-            views[0].image.height
+            views[0].image.height,
+            masks_loaded,
+            views.size()
         );
 
         // 3) Compute initial Gaussian scales and initialize GPU SoA buffers.
@@ -274,10 +359,23 @@ int main(int argc, char** argv) {
         hp.total_iters = opts.iters;
         hp.scene_radius = scene.scene_radius;
         hp.lambda_dssim = opts.lambda_dssim;
+        hp.floater_opacity_reg = parse_tier_floater(opts.floater_suppression);
+        hp.distraction_beta = parse_tier_distraction(opts.distraction_robustness);
         hp.grad_threshold = opts.grad_threshold;
         hp.percent_dense = opts.percent_dense;
         hp.min_opacity = opts.min_opacity;
         hp.max_gaussians = static_cast<size_t>(opts.max_gaussians);
+        if (hp.floater_opacity_reg > 0.0f) {
+            hp.min_opacity = std::max(hp.min_opacity, 0.005f + 2.0f * hp.floater_opacity_reg);
+        }
+        if (opts.preset != "default" || hp.floater_opacity_reg > 0.0f || hp.distraction_beta > 0.0f) {
+            std::printf(
+                "[fluxgs] Preset=%s | floater_suppression=%s (reg=%.4f min_opac=%.4f) | distraction_robustness=%s (beta=%.1f)\n",
+                opts.preset.c_str(),
+                opts.floater_suppression.c_str(), hp.floater_opacity_reg, hp.min_opacity,
+                opts.distraction_robustness.c_str(), hp.distraction_beta
+            );
+        }
 
         fluxgs::Rasterizer rasterizer;
         fluxgs::ShEnhancementMLP sh_mlp;
@@ -332,12 +430,14 @@ int main(int argc, char** argv) {
                 ++model.active_sh_degree;
             }
 
+            const uint8_t* cur_mask = view.mask.pixels.empty() ? nullptr : view.mask.pixels.data();
             fluxgs::StepMetrics m;
             if (sh_mlp.is_initialized()) {
                 sh_mlp.forward_to_effective(model, eff_dc_r, eff_dc_g, eff_dc_b, eff_l1);
                 swap_effective_sh();
                 m = rasterizer.forward_backward(
-                    model, view.cam, view.image.pixels.data(), hp.lambda_dssim, /*use_prefetched=*/true
+                    model, view.cam, view.image.pixels.data(), hp.lambda_dssim, /*use_prefetched=*/true,
+                    cur_mask, hp.distraction_beta
                 );
                 swap_effective_sh();
                 // Overlap next image H2D transfer with MLP backward + Adam step.
@@ -351,7 +451,8 @@ int main(int argc, char** argv) {
                 sh_mlp.backward_and_step(model, ++mlp_step, opts.mlp_lr);
             } else {
                 m = rasterizer.forward_backward(
-                    model, view.cam, view.image.pixels.data(), hp.lambda_dssim, /*use_prefetched=*/true
+                    model, view.cam, view.image.pixels.data(), hp.lambda_dssim, /*use_prefetched=*/true,
+                    cur_mask, hp.distraction_beta
                 );
                 if (iter < opts.iters) {
                     rasterizer.prefetch_gt_image(

@@ -49,8 +49,10 @@ struct TrainHyperparams {
     float lr_scale = 0.005f;
     float lr_rot = 0.001f;
 
-    // Loss weights
+    // Loss weights & robustness (Spirula-style tiers)
     float lambda_dssim = 0.2f;
+    float distraction_beta = 0.0f;    // 0 = off; >0 downweights high-residual outlier pixels
+    float floater_opacity_reg = 0.0f; // 0 = off; >0 gentle opacity decay to suppress floaters
 
     // Densification thresholds
     float grad_threshold = 0.0002f;
@@ -83,13 +85,16 @@ public:
 
     // Runs forward rasterization, L1+D-SSIM loss, backward pass, and fills model.g_* gradients.
     // gt_rgb_u8 is HWC uint8 RGB on host (width * height * 3 bytes).
+    // gt_mask_u8 is optional HW uint8 mask (255=keep, 0=ignore), or nullptr if unmasked.
     // If use_prefetched is true, waits on the async upload event instead of doing a blocking copy.
     StepMetrics forward_backward(
         GaussianModel& model,
         const CameraView& cam,
         const uint8_t* gt_rgb_u8,
         float lambda_dssim,
-        bool use_prefetched = false
+        bool use_prefetched = false,
+        const uint8_t* gt_mask_u8 = nullptr,
+        float distraction_beta = 0.0f
     );
 
     // Runs fused Adam update on all live Gaussians.
@@ -178,6 +183,7 @@ private:
     int prefetch_w_ = 0;
     int prefetch_h_ = 0;
     DeviceBuffer<float> gt_rgb_;     // 3 * W * H
+    DeviceBuffer<uint8_t> gt_mask_dev_; // W * H (optional)
     DeviceBuffer<float> render_rgb_; // 3 * W * H
     DeviceBuffer<float> dL_drgb_;    // 3 * W * H
     DeviceBuffer<float> final_T_;    // W * H

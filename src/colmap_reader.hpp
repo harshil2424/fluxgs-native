@@ -50,6 +50,12 @@ struct ImageRGB {
     std::vector<uint8_t> pixels; // HWC interleaved RGB, 3 bytes per pixel
 };
 
+struct ImageMask {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> pixels; // HW grayscale: 255 = keep, 0 = ignore
+};
+
 struct ColmapScene {
     std::string root_dir;
     std::unordered_map<uint32_t, ColmapCamera> cameras;
@@ -69,6 +75,15 @@ ImageRGB load_image_rgb(
     int max_resolution = 0,
     float* out_scale_x = nullptr,
     float* out_scale_y = nullptr
+);
+
+// Loads a grayscale mask (white=keep, black=ignore) matching image_rel_name inside masks_dir,
+// resized to (target_w, target_h). Returns empty pixels if no matching mask file exists.
+ImageMask load_image_mask(
+    const std::filesystem::path& masks_dir,
+    const std::string& image_rel_name,
+    int target_w,
+    int target_h
 );
 
 // Scales a camera's intrinsics/dimensions to match a resized image.

@@ -396,6 +396,76 @@ ImageRGB load_image_rgb(
     return img;
 }
 
+ImageMask load_image_mask(
+    const std::filesystem::path& masks_dir,
+    const std::string& image_rel_name,
+    int target_w,
+    int target_h
+) {
+    ImageMask out;
+    if (masks_dir.empty() || target_w <= 0 || target_h <= 0) {
+        return out;
+    }
+
+    const std::filesystem::path rel(image_rel_name);
+    const std::filesystem::path rel_no_ext = rel.parent_path() / rel.stem();
+    std::filesystem::path found;
+    for (const auto& cand : {
+             masks_dir / rel,
+             masks_dir / (rel_no_ext.string() + ".png"),
+             masks_dir / (rel_no_ext.string() + ".jpg"),
+             masks_dir / (rel_no_ext.string() + ".jpeg"),
+         }) {
+        if (std::filesystem::exists(cand)) {
+            found = cand;
+            break;
+        }
+    }
+    if (found.empty()) {
+        return out;
+    }
+
+    int w = 0, h = 0, c = 0;
+    unsigned char* raw = stbi_load(found.string().c_str(), &w, &h, &c, 1);
+    if (!raw) {
+        throw std::runtime_error(
+            std::string("stb_image failed to load mask '") + found.string() + "': " + stbi_failure_reason()
+        );
+    }
+
+    out.width = target_w;
+    out.height = target_h;
+    out.pixels.resize(static_cast<size_t>(target_w) * static_cast<size_t>(target_h));
+
+    if (w == target_w && h == target_h) {
+        out.pixels.assign(raw, raw + out.pixels.size());
+    } else {
+        const float sx = static_cast<float>(w) / static_cast<float>(target_w);
+        const float sy = static_cast<float>(h) / static_cast<float>(target_h);
+        for (int dy = 0; dy < target_h; ++dy) {
+            const int y0 = std::clamp(static_cast<int>(std::floor(dy * sy)), 0, h - 1);
+            const int y1 = std::clamp(static_cast<int>(std::ceil((dy + 1) * sy)), y0 + 1, h);
+            for (int dx = 0; dx < target_w; ++dx) {
+                const int x0 = std::clamp(static_cast<int>(std::floor(dx * sx)), 0, w - 1);
+                const int x1 = std::clamp(static_cast<int>(std::ceil((dx + 1) * sx)), x0 + 1, w);
+                uint32_t acc = 0, count = 0;
+                for (int yy = y0; yy < y1; ++yy) {
+                    const size_t row_off = static_cast<size_t>(yy) * static_cast<size_t>(w);
+                    for (int xx = x0; xx < x1; ++xx) {
+                        acc += raw[row_off + static_cast<size_t>(xx)];
+                        ++count;
+                    }
+                }
+                out.pixels[static_cast<size_t>(dy) * static_cast<size_t>(target_w) + static_cast<size_t>(dx)] =
+                    static_cast<uint8_t>(acc / count);
+            }
+        }
+    }
+
+    stbi_image_free(raw);
+    return out;
+}
+
 ColmapCamera scale_camera_to_size(const ColmapCamera& cam, int new_w, int new_h) {
     ColmapCamera out = cam;
     if (cam.width == 0 || cam.height == 0) {
