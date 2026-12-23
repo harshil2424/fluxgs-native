@@ -54,32 +54,40 @@ endforeach()
 option(FLUXGS_ENABLE_TURBOJPEG "Statically link libjpeg-turbo for fast JPEG decoding" ON)
 set(FLUXGS_HAS_TURBOJPEG FALSE)
 if(FLUXGS_ENABLE_TURBOJPEG)
-    include(FetchContent)
+    include(ExternalProject)
     find_program(NASM_EXECUTABLE nasm)
     if(NASM_EXECUTABLE)
-        set(WITH_SIMD ON CACHE BOOL "" FORCE)
+        set(TURBOJPEG_SIMD_FLAG ON)
         message(STATUS "libjpeg-turbo: found nasm (${NASM_EXECUTABLE}), enabling SIMD")
     else()
-        set(WITH_SIMD OFF CACHE BOOL "" FORCE)
+        set(TURBOJPEG_SIMD_FLAG OFF)
         message(STATUS "libjpeg-turbo: nasm not found, building portable C static decoder")
     endif()
-    set(ENABLE_SHARED OFF CACHE BOOL "" FORCE)
-    set(ENABLE_STATIC ON CACHE BOOL "" FORCE)
-    set(WITH_TURBOJPEG ON CACHE BOOL "" FORCE)
-    set(WITH_JAVA OFF CACHE BOOL "" FORCE)
-    set(WITH_TESTS OFF CACHE BOOL "" FORCE)
-    set(WITH_TOOLS OFF CACHE BOOL "" FORCE)
-    set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
-    FetchContent_Declare(
-        libjpeg_turbo
+    set(TURBOJPEG_PREFIX "${CMAKE_BINARY_DIR}/libjpeg_turbo_ep")
+    set(TURBOJPEG_INSTALL_DIR "${TURBOJPEG_PREFIX}/install")
+    set(TURBOJPEG_STATIC_LIB "${TURBOJPEG_INSTALL_DIR}/lib/libturbojpeg.a")
+    set(TURBOJPEG_INCLUDE_DIR "${TURBOJPEG_INSTALL_DIR}/include")
+    ExternalProject_Add(
+        libjpeg_turbo_ep
         GIT_REPOSITORY https://github.com/libjpeg-turbo/libjpeg-turbo.git
         GIT_TAG 3.0.4
         GIT_SHALLOW TRUE
+        PREFIX "${TURBOJPEG_PREFIX}"
+        CMAKE_ARGS
+            -DCMAKE_INSTALL_PREFIX=${TURBOJPEG_INSTALL_DIR}
+            -DCMAKE_INSTALL_LIBDIR=lib
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+            -DENABLE_SHARED=OFF
+            -DENABLE_STATIC=ON
+            -DWITH_TURBOJPEG=ON
+            -DWITH_SIMD=${TURBOJPEG_SIMD_FLAG}
+            -DWITH_JAVA=OFF
+            -DWITH_TESTS=OFF
+        BUILD_BYPRODUCTS "${TURBOJPEG_STATIC_LIB}"
     )
-    FetchContent_MakeAvailable(libjpeg_turbo)
-    if(TARGET turbojpeg-static)
-        set(FLUXGS_HAS_TURBOJPEG TRUE)
-    endif()
+    set(FLUXGS_HAS_TURBOJPEG TRUE)
 endif()
 
 add_executable(fluxgs ${FLUXGS_SOURCES})
@@ -92,10 +100,11 @@ target_include_directories(fluxgs PRIVATE
 )
 
 if(FLUXGS_HAS_TURBOJPEG)
+    add_dependencies(fluxgs libjpeg_turbo_ep)
     target_compile_definitions(fluxgs PRIVATE FLUXGS_HAVE_TURBOJPEG=1)
-    target_include_directories(fluxgs PRIVATE "${libjpeg_turbo_SOURCE_DIR}" "${libjpeg_turbo_BINARY_DIR}")
-    target_link_libraries(fluxgs PRIVATE turbojpeg-static)
-    message(STATUS "Flux-GS: linked static libjpeg-turbo")
+    target_include_directories(fluxgs PRIVATE "${TURBOJPEG_INCLUDE_DIR}")
+    target_link_libraries(fluxgs PRIVATE "${TURBOJPEG_STATIC_LIB}")
+    message(STATUS "Flux-GS: linked static libjpeg-turbo via ExternalProject_Add")
 endif()
 
 # --- Compiler Flags ---
