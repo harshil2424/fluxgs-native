@@ -245,9 +245,15 @@ int run_extract_command(int argc, char** argv) {
         const double sharp = compute_sharpness_laplacian(cur_frame.data(), info.width, info.height, score_stride);
 
         if (adaptive && has_best && !last_saved.empty() && motion_flush > 0.0) {
-            const double mad = compute_mad(cur_frame.data(), last_saved.data(), info.width, info.height, score_stride * 2);
-            if (mad > motion_flush && in_window >= std::max(2, window / 3)) {
-                flush_best();
+            // Only flush early on high motion if the current window candidate is reasonably sharp
+            // relative to previously saved frames; otherwise keep searching the window for a sharper frame.
+            const double avg_saved_sharp = saved > 0 ? (sum_sel_sharp / saved) : 0.0;
+            const bool sharp_enough = (saved == 0) || (avg_saved_sharp <= 0.0) || (best_score >= 0.35 * avg_saved_sharp);
+            if (sharp_enough && in_window >= std::max(2, window / 3)) {
+                const double mad = compute_mad(cur_frame.data(), last_saved.data(), info.width, info.height, score_stride * 2);
+                if (mad > motion_flush) {
+                    flush_best();
+                }
             }
         }
 
