@@ -15,9 +15,11 @@
 #ifdef _WIN32
 #define fluxgs_popen _popen
 #define fluxgs_pclose _pclose
+#define FLUXGS_POPEN_READ "rb"
 #else
 #define fluxgs_popen popen
 #define fluxgs_pclose pclose
+#define FLUXGS_POPEN_READ "r"
 #endif
 
 namespace fluxgs {
@@ -188,7 +190,7 @@ int run_extract_command(int argc, char** argv) {
 
     const std::string ff_cmd =
         "ffmpeg -v error -i " + shell_quote(video_path) + " -f rawvideo -pix_fmt rgb24 -";
-    FILE* pipe = fluxgs_popen(ff_cmd.c_str(), "rb");
+    FILE* pipe = fluxgs_popen(ff_cmd.c_str(), FLUXGS_POPEN_READ);
     if (!pipe) {
         throw std::runtime_error("Failed to launch ffmpeg. Ensure ffmpeg is installed on PATH.");
     }
