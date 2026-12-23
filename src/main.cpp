@@ -54,6 +54,9 @@ struct CliOptions {
     float mlp_lr = 1e-3f;
     bool enable_mlp = true;
     bool export_json = true;
+    bool exposure_wb = false;
+    float exposure_lr = 0.05f;
+    float exposure_reg = 0.01f;
     bool quiet = false;
     bool white_bg = false;
 };
@@ -119,6 +122,9 @@ void print_usage(const char* argv0) {
         "  --mlp-lr <float>             4-layer SH MLP learning rate (default: 0.001)\n"
         "  --no-mlp                     Disable attribute-conditioned SH enhancement MLP\n"
         "  --no-json                    Skip mobile quantized scene.json export\n"
+        "  --exposure-wb                Enable per-view affine exposure & white-balance correction\n"
+        "  --exposure-lr <float>        Per-view exposure/WB learning rate (default: 0.05)\n"
+        "  --exposure-reg <float>       Identity regularization for exposure/WB (default: 0.01)\n"
         "  --quiet                      Print only milestones and final summary\n"
         "  --white-bg                   Use white background instead of black\n"
         "  --help                       Show this message\n",
@@ -197,6 +203,12 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.enable_mlp = false;
         } else if (arg == "--no-json") {
             opts.export_json = false;
+        } else if (arg == "--exposure-wb") {
+            opts.exposure_wb = true;
+        } else if (arg == "--exposure-lr") {
+            opts.exposure_lr = std::strtof(need_val("--exposure-lr"), nullptr);
+        } else if (arg == "--exposure-reg") {
+            opts.exposure_reg = std::strtof(need_val("--exposure-reg"), nullptr);
         } else if (arg == "--quiet") {
             opts.quiet = true;
         } else if (arg == "--white-bg") {
@@ -321,13 +333,18 @@ int main(int argc, char** argv) {
             views.push_back(LoadedView{fluxgs::make_camera_view(scaled_cam, img_meta, bg), std::move(rgb), std::move(mask)});
         }
         std::printf(
-            "[data] Preloaded %zu views (%.1f MB host RAM) | sample res=%dx%d | masks=%zu/%zu\n",
+            "[data] Preloaded %zu views (%.1f MB host RAM) | sample res=%dx%d | masks=%zu/%zu | decoder=%s\n",
             views.size(),
             static_cast<double>(total_img_bytes) / (1024.0 * 1024.0),
             views[0].image.width,
             views[0].image.height,
             masks_loaded,
-            views.size()
+            views.size(),
+#ifdef FLUXGS_HAVE_TURBOJPEG
+            "libjpeg-turbo(static)+stb"
+#else
+            "stb"
+#endif
         );
 
         // 3) Compute initial Gaussian scales and initialize GPU SoA buffers.
@@ -417,6 +434,21 @@ int main(int argc, char** argv) {
             views[cur_vid].image.height
         );
 
+        // Optional per-view affine exposure / white-balance parameters: [sr, sg, sb, br, bg, bb] per view.
+        std::vector<float> wb_params;
+        if (opts.exposure_wb) {
+            wb_params.resize(views.size() * 6u, 0.0f);
+            for (size_t i = 0; i < views.size(); ++i) {
+                wb_params[i * 6u + 0] = 1.0f;
+                wb_params[i * 6u + 1] = 1.0f;
+                wb_params[i * 6u + 2] = 1.0f;
+            }
+            std::printf(
+                "[fluxgs] Exposure/WB correction enabled (%zu views, lr=%.4g, reg=%.4g)\n",
+                views.size(), opts.exposure_lr, opts.exposure_reg
+            );
+        }
+
         const auto t_train_start = std::chrono::steady_clock::now();
 
         // 4) Main training loop.
@@ -431,13 +463,15 @@ int main(int argc, char** argv) {
             }
 
             const uint8_t* cur_mask = view.mask.pixels.empty() ? nullptr : view.mask.pixels.data();
+            const float* cur_wb = opts.exposure_wb ? (wb_params.data() + cur_vid * 6u) : nullptr;
+            float wb_grad[6] = {0, 0, 0, 0, 0, 0};
             fluxgs::StepMetrics m;
             if (sh_mlp.is_initialized()) {
                 sh_mlp.forward_to_effective(model, eff_dc_r, eff_dc_g, eff_dc_b, eff_l1);
                 swap_effective_sh();
                 m = rasterizer.forward_backward(
                     model, view.cam, view.image.pixels.data(), hp.lambda_dssim, /*use_prefetched=*/true,
-                    cur_mask, hp.distraction_beta
+                    cur_mask, hp.distraction_beta, cur_wb, opts.exposure_wb ? wb_grad : nullptr
                 );
                 swap_effective_sh();
                 // Overlap next image H2D transfer with MLP backward + Adam step.
@@ -452,7 +486,7 @@ int main(int argc, char** argv) {
             } else {
                 m = rasterizer.forward_backward(
                     model, view.cam, view.image.pixels.data(), hp.lambda_dssim, /*use_prefetched=*/true,
-                    cur_mask, hp.distraction_beta
+                    cur_mask, hp.distraction_beta, cur_wb, opts.exposure_wb ? wb_grad : nullptr
                 );
                 if (iter < opts.iters) {
                     rasterizer.prefetch_gt_image(
@@ -460,6 +494,13 @@ int main(int argc, char** argv) {
                         views[next_vid].image.width,
                         views[next_vid].image.height
                     );
+                }
+            }
+            if (opts.exposure_wb) {
+                float* p = wb_params.data() + cur_vid * 6u;
+                for (int c = 0; c < 3; ++c) {
+                    p[c]     = std::clamp(p[c]     - opts.exposure_lr * (wb_grad[c]     + opts.exposure_reg * (p[c] - 1.0f)), 0.25f, 4.0f);
+                    p[3 + c] = std::clamp(p[3 + c] - opts.exposure_lr * (wb_grad[3 + c] + opts.exposure_reg * p[3 + c]), -0.5f, 0.5f);
                 }
             }
             rasterizer.adam_step(model, iter, hp);
@@ -621,6 +662,22 @@ int main(int argc, char** argv) {
         fluxgs::export_ply(model, out_dir / "scene.ply");
         if (opts.export_json) {
             fluxgs::export_scene_json(model, out_dir / "scene.json", mlp_baked);
+        }
+
+        if (opts.exposure_wb && !wb_params.empty()) {
+            float min_s = 1e9f, max_s = -1e9f, min_b = 1e9f, max_b = -1e9f;
+            for (size_t i = 0; i < views.size(); ++i) {
+                for (int c = 0; c < 3; ++c) {
+                    min_s = std::min(min_s, wb_params[i * 6u + c]);
+                    max_s = std::max(max_s, wb_params[i * 6u + c]);
+                    min_b = std::min(min_b, wb_params[i * 6u + 3 + c]);
+                    max_b = std::max(max_b, wb_params[i * 6u + 3 + c]);
+                }
+            }
+            std::printf(
+                "[exposure-wb] Final learned affine range: scale=[%.3f, %.3f] bias=[%.3f, %.3f]\n",
+                min_s, max_s, min_b, max_b
+            );
         }
 
         const double total_sec = std::chrono::duration<double>(

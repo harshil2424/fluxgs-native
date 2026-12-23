@@ -168,7 +168,7 @@ def main():
     run_cmd(f"ls -lh {binary}", check=False)
 
     ldd_text = LDD_LOG.read_text(encoding="utf-8", errors="replace")
-    forbidden = ["libcudart.so", "libstdc++.so", "libgcc_s.so", "libpython"]
+    forbidden = ["libcudart.so", "libstdc++.so", "libgcc_s.so", "libpython", "libturbojpeg.so"]
     violations = [lib for lib in forbidden if lib in ldd_text]
     if violations:
         print(f"WARNING: Forbidden shared library dependencies found: {violations}", flush=True)
@@ -190,119 +190,42 @@ def main():
         shutil.rmtree(OUT_DIR)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    print("\n=== Running Phase A Verification Suite ===", flush=True)
-    phase_a_dir = WORK_DIR / "phase_a_tests"
-    if phase_a_dir.exists():
-        shutil.rmtree(phase_a_dir)
-    phase_a_dir.mkdir(parents=True, exist_ok=True)
+    print("\n=== Running Phase B Verification Suite ===", flush=True)
+    phase_b_dir = WORK_DIR / "phase_b_tests"
+    if phase_b_dir.exists():
+        shutil.rmtree(phase_b_dir)
+    phase_b_dir.mkdir(parents=True, exist_ok=True)
 
-    # Test 1: --preset compact (with --iters 600 override)
-    print("\n--- [Test 1/4] --preset compact --iters 600 ---", flush=True)
-    t1_out = phase_a_dir / "t1_preset"
+    # Test 1: Static libjpeg-turbo decode + baseline regression
+    print("\n--- [Test 1/2] Baseline + libjpeg-turbo decode (--preset compact --iters 600) ---", flush=True)
+    t1_out = phase_b_dir / "t1_baseline"
     run_cmd(
         f'{binary} --input "{scene_dir}" --output "{t1_out}" --preset compact --iters 600 --log-every 200 --no-json',
         cwd=WORK_DIR,
-        log_path=phase_a_dir / "t1_preset.log",
+        log_path=phase_b_dir / "t1_baseline.log",
         check=True,
     )
 
-    # Test 2: --masks (generate real PNG masks for first 10 images)
-    print("\n--- [Test 2/4] --masks support ---", flush=True)
-    masks_dir = phase_a_dir / "synth_masks"
-    masks_dir.mkdir(parents=True, exist_ok=True)
-    src_imgs = sorted((scene_dir / "images").glob("*.*"))[:10]
-    for p in src_imgs:
-        subprocess.run(
-            [
-                sys.executable, "-c",
-                "from PIL import Image, ImageDraw; import sys; "
-                "im = Image.open(sys.argv[1]); w, h = im.size; "
-                "m = Image.new('L', (w, h), 255); "
-                "d = ImageDraw.Draw(m); d.rectangle([w//4, h//4, 3*w//4, 3*h//4], fill=0); "
-                "m.save(sys.argv[2])",
-                str(p),
-                str(masks_dir / (p.stem + ".png")),
-            ],
-            check=True,
-        )
-    t2_out = phase_a_dir / "t2_masks"
+    # Test 2: Per-view exposure / white-balance correction
+    print("\n--- [Test 2/2] --exposure-wb (--preset compact --iters 600 --exposure-wb) ---", flush=True)
+    t2_out = phase_b_dir / "t2_exposure_wb"
     run_cmd(
-        f'{binary} --input "{scene_dir}" --output "{t2_out}" --masks "{masks_dir}" --preset compact --iters 200 --log-every 100 --no-json',
+        f'{binary} --input "{scene_dir}" --output "{t2_out}" --preset compact --iters 600 --exposure-wb --log-every 200 --no-json',
         cwd=WORK_DIR,
-        log_path=phase_a_dir / "t2_masks.log",
-        check=True,
-    )
-    t2_log = (phase_a_dir / "t2_masks.log").read_text(encoding="utf-8", errors="replace")
-    if "masks=10/" in t2_log:
-        print("PASS [Test 2/4]: Loaded exact 10 synthetic masks.", flush=True)
-    else:
-        print("WARNING [Test 2/4]: Expected masks=10/ in log!", flush=True)
-
-    # Test 3: --floater-suppression mild --distraction-robustness mild
-    print("\n--- [Test 3/4] --floater-suppression mild --distraction-robustness mild ---", flush=True)
-    t3_out = phase_a_dir / "t3_robust"
-    run_cmd(
-        f'{binary} --input "{scene_dir}" --output "{t3_out}" --preset compact --iters 600 --floater-suppression mild --distraction-robustness mild --log-every 200 --no-json',
-        cwd=WORK_DIR,
-        log_path=phase_a_dir / "t3_robust.log",
+        log_path=phase_b_dir / "t2_exposure_wb.log",
         check=True,
     )
 
-    # Test 4: fluxgs slice (512x256 equirect + mask -> 6 x 128x128 cam0..cam5)
-    print("\n--- [Test 4/4] fluxgs slice ---", flush=True)
-    eq_img_dir = phase_a_dir / "eq_imgs"
-    eq_msk_dir = phase_a_dir / "eq_masks"
-    slice_out = phase_a_dir / "sliced_rig"
-    eq_img_dir.mkdir(parents=True, exist_ok=True)
-    eq_msk_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            sys.executable, "-c",
-            "from PIL import Image, ImageDraw; import sys; "
-            "im = Image.new('RGB', (512, 256), (40, 120, 200)); "
-            "d = ImageDraw.Draw(im); d.rectangle([0, 128, 512, 256], fill=(80, 160, 80)); "
-            "im.save(sys.argv[1]); "
-            "m = Image.new('L', (512, 256), 255); "
-            "dm = ImageDraw.Draw(m); dm.ellipse([200, 100, 312, 212], fill=0); "
-            "m.save(sys.argv[2])",
-            str(eq_img_dir / "pano_0001.png"),
-            str(eq_msk_dir / "pano_0001.png"),
-        ],
-        check=True,
-    )
-    run_cmd(
-        f'{binary} slice --input "{eq_img_dir}" --output "{slice_out}" --masks "{eq_msk_dir}"',
-        cwd=WORK_DIR,
-        log_path=phase_a_dir / "t4_slice.log",
-        check=True,
-    )
-    img_faces = sorted(slice_out.glob("images/cam*/pano_0001.png"))
-    msk_faces = sorted(slice_out.glob("masks/cam*/pano_0001.png"))
-    print(f"PASS [Test 4/4]: Sliced {len(img_faces)}/6 image faces and {len(msk_faces)}/6 mask faces.", flush=True)
-    if len(img_faces) != 6 or len(msk_faces) != 6:
-        raise RuntimeError(f"Expected 6 image and 6 mask faces, got {len(img_faces)} and {len(msk_faces)}")
-    subprocess.run(
-        [
-            sys.executable, "-c",
-            "from PIL import Image; import sys; "
-            "im = Image.open(sys.argv[1]); m = Image.open(sys.argv[2]); "
-            "print(f'Sample face cam0 size={im.size} mode={im.mode} | mask size={m.size} mode={m.mode}'); "
-            "assert im.size == (128, 128) and m.size == (128, 128)",
-            str(img_faces[0]),
-            str(msk_faces[0]),
-        ],
-        check=True,
-    )
-
-    print("\n=== Phase A Summary ===", flush=True)
-    for name in ("t1_preset.log", "t2_masks.log", "t3_robust.log", "t4_slice.log"):
-        lines = (phase_a_dir / name).read_text(encoding="utf-8", errors="replace").strip().splitlines()
-        print(f"--- {name} (last 3 lines) ---", flush=True)
-        for line in lines[-3:]:
-            print(line, flush=True)
+    print("\n=== Phase B Summary ===", flush=True)
+    for name in ("t1_baseline.log", "t2_exposure_wb.log"):
+        lines = (phase_b_dir / name).read_text(encoding="utf-8", errors="replace").strip().splitlines()
+        print(f"--- {name} (key lines) ---", flush=True)
+        for line in lines:
+            if any(k in line for k in ("decoder=", "Exposure/WB", "exposure-wb", "Done in", "600/600")):
+                print(line, flush=True)
 
     print("\n=== Output Files ===", flush=True)
-    run_cmd(f"ls -lh {phase_a_dir}", check=False)
+    run_cmd(f"ls -lh {phase_b_dir}", check=False)
 
 
 if __name__ == "__main__":

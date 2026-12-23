@@ -86,6 +86,8 @@ public:
     // Runs forward rasterization, L1+D-SSIM loss, backward pass, and fills model.g_* gradients.
     // gt_rgb_u8 is HWC uint8 RGB on host (width * height * 3 bytes).
     // gt_mask_u8 is optional HW uint8 mask (255=keep, 0=ignore), or nullptr if unmasked.
+    // exposure_wb is optional 6-float affine color transform [sr, sg, sb, br, bg, bb] applied to pred before loss.
+    // If out_exposure_grad != nullptr, writes the 6-float gradient [dL/dsr, dL/dsg, dL/dsb, dL/dbr, dL/dbg, dL/dbb].
     // If use_prefetched is true, waits on the async upload event instead of doing a blocking copy.
     StepMetrics forward_backward(
         GaussianModel& model,
@@ -94,7 +96,9 @@ public:
         float lambda_dssim,
         bool use_prefetched = false,
         const uint8_t* gt_mask_u8 = nullptr,
-        float distraction_beta = 0.0f
+        float distraction_beta = 0.0f,
+        const float* exposure_wb = nullptr,
+        float* out_exposure_grad = nullptr
     );
 
     // Runs fused Adam update on all live Gaussians.
@@ -196,6 +200,10 @@ private:
 
     // Scalar loss accumulators [0]=l1, [1]=ssim_sum, [2]=mse_sum
     DeviceBuffer<double> loss_accum_;
+
+    // Optional per-view exposure/WB buffers
+    DeviceBuffer<float> pred_wb_rgb_; // 3 * W * H (only allocated when exposure_wb != nullptr)
+    DeviceBuffer<float> wb_grad_dev_; // 6 floats: dL/ds[3], dL/db[3]
 };
 
 } // namespace fluxgs

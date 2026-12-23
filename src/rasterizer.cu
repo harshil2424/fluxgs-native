@@ -1309,6 +1309,63 @@ void Rasterizer::prefetch_gt_image(const uint8_t* host_rgb_u8, int width, int he
     prefetch_h_ = height;
 }
 
+__global__ void apply_exposure_wb_kernel(
+    int npix,
+    const float* __restrict__ pred,
+    float* __restrict__ out,
+    float sr, float sg, float sb,
+    float br, float bg, float bb
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= npix) return;
+    out[i]            = pred[i] * sr + br;
+    out[npix + i]     = pred[npix + i] * sg + bg;
+    out[2 * npix + i] = pred[2 * npix + i] * sb + bb;
+}
+
+__global__ void exposure_wb_backward_kernel(
+    int npix,
+    const float* __restrict__ pred,
+    float* __restrict__ dL_dpred,
+    float sr, float sg, float sb,
+    float* __restrict__ dL_wb
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float gsr = 0.0f, gsg = 0.0f, gsb = 0.0f;
+    float gbr = 0.0f, gbg = 0.0f, gbb = 0.0f;
+
+    if (i < npix) {
+        const float dr = dL_dpred[i];
+        const float dg = dL_dpred[npix + i];
+        const float db = dL_dpred[2 * npix + i];
+        gsr = dr * pred[i];
+        gsg = dg * pred[npix + i];
+        gsb = db * pred[2 * npix + i];
+        gbr = dr;
+        gbg = dg;
+        gbb = db;
+        dL_dpred[i]            = dr * sr;
+        dL_dpred[npix + i]     = dg * sg;
+        dL_dpred[2 * npix + i] = db * sb;
+    }
+
+    // Block reduction into 6 scalars
+    __shared__ float s_acc[6][256];
+    const int tid = threadIdx.x;
+    s_acc[0][tid] = gsr; s_acc[1][tid] = gsg; s_acc[2][tid] = gsb;
+    s_acc[3][tid] = gbr; s_acc[4][tid] = gbg; s_acc[5][tid] = gbb;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            for (int k = 0; k < 6; ++k) s_acc[k][tid] += s_acc[k][tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        for (int k = 0; k < 6; ++k) atomicAdd(&dL_wb[k], s_acc[k][0]);
+    }
+}
+
 StepMetrics Rasterizer::forward_backward(
     GaussianModel& model,
     const CameraView& cam,
@@ -1316,7 +1373,9 @@ StepMetrics Rasterizer::forward_backward(
     float lambda_dssim,
     bool use_prefetched,
     const uint8_t* gt_mask_u8,
-    float distraction_beta
+    float distraction_beta,
+    const float* exposure_wb,
+    float* out_exposure_grad
 ) {
     StepMetrics metrics;
     const size_t n = model.count;
@@ -1440,7 +1499,22 @@ StepMetrics Rasterizer::forward_backward(
     );
     CUDA_CHECK_LAST();
 
-    // 6) L1 + D-SSIM loss forward & backward.
+    // 6) Optional per-view exposure/WB affine adjustment + L1 + D-SSIM loss forward & backward.
+    const float* loss_pred = render_rgb_.data();
+    if (exposure_wb != nullptr) {
+        const size_t rgb_elems = static_cast<size_t>(3) * static_cast<size_t>(npix);
+        if (pred_wb_rgb_.size() < rgb_elems) {
+            pred_wb_rgb_.allocate(rgb_elems);
+        }
+        apply_exposure_wb_kernel<<<(npix + kThreads - 1) / kThreads, kThreads>>>(
+            npix, render_rgb_.data(), pred_wb_rgb_.data(),
+            exposure_wb[0], exposure_wb[1], exposure_wb[2],
+            exposure_wb[3], exposure_wb[4], exposure_wb[5]
+        );
+        CUDA_CHECK_LAST();
+        loss_pred = pred_wb_rgb_.data();
+    }
+
     const uint8_t* mask_ptr = nullptr;
     if (gt_mask_u8 != nullptr) {
         const size_t mask_bytes = static_cast<size_t>(cam.width) * static_cast<size_t>(cam.height);
@@ -1452,7 +1526,7 @@ StepMetrics Rasterizer::forward_backward(
     }
     l1_ssim_forward_kernel<<<grid_tile, block_tile>>>(
         cam.width, cam.height, lambda_dssim,
-        render_rgb_.data(), gt_rgb_.data(),
+        loss_pred, gt_rgb_.data(),
         mask_ptr, distraction_beta,
         dL_drgb_.data(), ssim_dL_dmu_.data(), ssim_dL_dsig2_.data(), ssim_dL_dsigxy_.data(),
         loss_accum_.data()
@@ -1461,11 +1535,27 @@ StepMetrics Rasterizer::forward_backward(
 
     ssim_backward_kernel<<<grid_tile, block_tile>>>(
         cam.width, cam.height,
-        render_rgb_.data(), gt_rgb_.data(),
+        loss_pred, gt_rgb_.data(),
         ssim_dL_dmu_.data(), ssim_dL_dsig2_.data(), ssim_dL_dsigxy_.data(),
         dL_drgb_.data()
     );
     CUDA_CHECK_LAST();
+
+    if (exposure_wb != nullptr) {
+        if (wb_grad_dev_.size() < 6) {
+            wb_grad_dev_.allocate(6);
+        }
+        wb_grad_dev_.zero();
+        exposure_wb_backward_kernel<<<(npix + kThreads - 1) / kThreads, kThreads>>>(
+            npix, render_rgb_.data(), dL_drgb_.data(),
+            exposure_wb[0], exposure_wb[1], exposure_wb[2],
+            wb_grad_dev_.data()
+        );
+        CUDA_CHECK_LAST();
+        if (out_exposure_grad != nullptr) {
+            wb_grad_dev_.download(out_exposure_grad, 6);
+        }
+    }
 
     // 7) Backward tile rasterization & backward projection.
     if (num_rendered > 0) {

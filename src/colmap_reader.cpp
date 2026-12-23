@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +17,10 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
+
+#ifdef FLUXGS_HAVE_TURBOJPEG
+#include <turbojpeg.h>
+#endif
 
 namespace fluxgs {
 namespace {
@@ -330,6 +335,49 @@ ColmapScene load_colmap_scene(const std::filesystem::path& scene_dir) {
     return scene;
 }
 
+static bool is_jpeg_path(const std::string& path) {
+    if (path.size() < 4) return false;
+    auto ends_ci = [&](const char* suffix, size_t n) {
+        if (path.size() < n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(path[path.size() - n + i])));
+            if (a != suffix[i]) return false;
+        }
+        return true;
+    };
+    return ends_ci(".jpg", 4) || ends_ci(".jpeg", 5);
+}
+
+#ifdef FLUXGS_HAVE_TURBOJPEG
+static bool decode_jpeg_turbo(const std::string& path, std::vector<uint8_t>& out_rgb, int& out_w, int& out_h) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const std::streamsize sz = in.tellg();
+    if (sz <= 0) return false;
+    in.seekg(0, std::ios::beg);
+    std::vector<unsigned char> jbuf(static_cast<size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(jbuf.data()), sz)) return false;
+
+    tjhandle h = tjInitDecompress();
+    if (!h) return false;
+    int w = 0, hh = 0, subsamp = 0, cs = 0;
+    if (tjDecompressHeader3(h, jbuf.data(), static_cast<unsigned long>(jbuf.size()), &w, &hh, &subsamp, &cs) != 0) {
+        tjDestroy(h);
+        return false;
+    }
+    out_rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(hh) * 3u);
+    const int rc = tjDecompress2(
+        h, jbuf.data(), static_cast<unsigned long>(jbuf.size()),
+        out_rgb.data(), w, 0, hh, TJPF_RGB, TJFLAG_FASTDCT
+    );
+    tjDestroy(h);
+    if (rc != 0) return false;
+    out_w = w;
+    out_h = hh;
+    return true;
+}
+#endif
+
 ImageRGB load_image_rgb(
     const std::string& path,
     int max_resolution,
@@ -337,11 +385,21 @@ ImageRGB load_image_rgb(
     float* out_scale_y
 ) {
     int w = 0, h = 0, c = 0;
-    unsigned char* raw = stbi_load(path.c_str(), &w, &h, &c, 3);
-    if (!raw) {
-        throw std::runtime_error(
-            std::string("stb_image failed to load '") + path + "': " + stbi_failure_reason()
-        );
+    unsigned char* raw = nullptr;
+    std::vector<uint8_t> turbo_buf;
+#ifdef FLUXGS_HAVE_TURBOJPEG
+    if (is_jpeg_path(path) && decode_jpeg_turbo(path, turbo_buf, w, h)) {
+        raw = turbo_buf.data();
+    }
+#endif
+    const bool from_stb = (raw == nullptr);
+    if (from_stb) {
+        raw = stbi_load(path.c_str(), &w, &h, &c, 3);
+        if (!raw) {
+            throw std::runtime_error(
+                std::string("stb_image failed to load '") + path + "': " + stbi_failure_reason()
+            );
+        }
     }
 
     ImageRGB img;
@@ -392,7 +450,9 @@ ImageRGB load_image_rgb(
         if (out_scale_y) *out_scale_y = 1.0f;
     }
 
-    stbi_image_free(raw);
+    if (from_stb) {
+        stbi_image_free(raw);
+    }
     return img;
 }
 

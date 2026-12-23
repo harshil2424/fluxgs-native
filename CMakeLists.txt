@@ -50,6 +50,38 @@ foreach(EXTRA_SRC src/flux_ops.cu src/flux_mlp.cu)
     endif()
 endforeach()
 
+# --- Optional Static libjpeg-turbo (fast JPEG preload, zero runtime deps) ---
+option(FLUXGS_ENABLE_TURBOJPEG "Statically link libjpeg-turbo for fast JPEG decoding" ON)
+set(FLUXGS_HAS_TURBOJPEG FALSE)
+if(FLUXGS_ENABLE_TURBOJPEG)
+    include(FetchContent)
+    find_program(NASM_EXECUTABLE nasm)
+    if(NASM_EXECUTABLE)
+        set(WITH_SIMD ON CACHE BOOL "" FORCE)
+        message(STATUS "libjpeg-turbo: found nasm (${NASM_EXECUTABLE}), enabling SIMD")
+    else()
+        set(WITH_SIMD OFF CACHE BOOL "" FORCE)
+        message(STATUS "libjpeg-turbo: nasm not found, building portable C static decoder")
+    endif()
+    set(ENABLE_SHARED OFF CACHE BOOL "" FORCE)
+    set(ENABLE_STATIC ON CACHE BOOL "" FORCE)
+    set(WITH_TURBOJPEG ON CACHE BOOL "" FORCE)
+    set(WITH_JAVA OFF CACHE BOOL "" FORCE)
+    set(WITH_TESTS OFF CACHE BOOL "" FORCE)
+    set(WITH_TOOLS OFF CACHE BOOL "" FORCE)
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+    FetchContent_Declare(
+        libjpeg_turbo
+        GIT_REPOSITORY https://github.com/libjpeg-turbo/libjpeg-turbo.git
+        GIT_TAG 3.0.4
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(libjpeg_turbo)
+    if(TARGET turbojpeg-static)
+        set(FLUXGS_HAS_TURBOJPEG TRUE)
+    endif()
+endif()
+
 add_executable(fluxgs ${FLUXGS_SOURCES})
 
 target_include_directories(fluxgs PRIVATE
@@ -58,6 +90,13 @@ target_include_directories(fluxgs PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/glm"
     ${CUDAToolkit_INCLUDE_DIRS}
 )
+
+if(FLUXGS_HAS_TURBOJPEG)
+    target_compile_definitions(fluxgs PRIVATE FLUXGS_HAVE_TURBOJPEG=1)
+    target_include_directories(fluxgs PRIVATE "${libjpeg_turbo_SOURCE_DIR}" "${libjpeg_turbo_BINARY_DIR}")
+    target_link_libraries(fluxgs PRIVATE turbojpeg-static)
+    message(STATUS "Flux-GS: linked static libjpeg-turbo")
+endif()
 
 # --- Compiler Flags ---
 target_compile_options(fluxgs PRIVATE
