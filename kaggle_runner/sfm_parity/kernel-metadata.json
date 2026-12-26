@@ -1,0 +1,20 @@
+{
+  "id": "harshilpatel2424/fluxgs-sfm-parity",
+  "title": "fluxgs-sfm-parity",
+  "code_file": "parity_runner.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "mojahidmahin/tandt-db",
+    "harshilpatel2424/spirula-vulkan-ref",
+    "harshilpatel2424/fluxgs-sfm-src"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": []
+}
