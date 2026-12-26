@@ -18,3 +18,10 @@ Thumbs.db
 kaggle.json
 .env
 *.token
+
+# Internal dev notes & SfM parity harness (kept locally, not pushed)
+features.md
+plan.md
+progress.md
+sfm_progress.md
+kaggle_runner/sfm_parity/
