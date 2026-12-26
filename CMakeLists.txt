@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 project(fluxgs-native
     VERSION 0.1.0
     DESCRIPTION "Standalone single-binary Flux-GS trainer (C++20 + CUDA)"
-    LANGUAGES CXX CUDA
+    LANGUAGES C CXX CUDA
 )
 
 # --- Standards ---
@@ -50,6 +50,18 @@ foreach(EXTRA_SRC src/flux_ops.cu src/flux_mlp.cu)
         list(APPEND FLUXGS_SOURCES "${EXTRA_SRC}")
     endif()
 endforeach()
+
+# --- Optional Integrated Pure-CUDA SfM ('fluxgs sfm') ---
+option(FLUXGS_BUILD_SFM "Build integrated pure-CUDA SfM subcommand ('fluxgs sfm')" ON)
+if(FLUXGS_BUILD_SFM)
+    set(FLUXGS_SFM_PROVIDE_STB_IMPL OFF CACHE BOOL "" FORCE)
+    set(FLUXGS_SFM_CPU_TESTS OFF CACHE BOOL "" FORCE)
+    add_subdirectory(src/sfm)
+    list(APPEND FLUXGS_SOURCES src/sfm_cmd.cpp src/undistort_cmd.cpp src/pipeline_cmd.cpp)
+    set_source_files_properties(src/sfm_cmd.cpp src/undistort_cmd.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/sfm/compat"
+    )
+endif()
 
 # --- Optional Static libjpeg-turbo (fast JPEG preload, zero runtime deps) ---
 option(FLUXGS_ENABLE_TURBOJPEG "Statically link libjpeg-turbo for fast JPEG decoding" ON)
@@ -106,6 +118,12 @@ if(FLUXGS_HAS_TURBOJPEG)
     target_include_directories(fluxgs PRIVATE "${TURBOJPEG_INCLUDE_DIR}")
     target_link_libraries(fluxgs PRIVATE "${TURBOJPEG_STATIC_LIB}")
     message(STATUS "Flux-GS: linked static libjpeg-turbo via ExternalProject_Add")
+endif()
+
+if(FLUXGS_BUILD_SFM)
+    target_compile_definitions(fluxgs PRIVATE FLUXGS_HAVE_SFM=1)
+    target_link_libraries(fluxgs PRIVATE fluxgs_sfm)
+    message(STATUS "Flux-GS: integrated pure-CUDA SfM ('fluxgs sfm')")
 endif()
 
 # --- Compiler Flags ---

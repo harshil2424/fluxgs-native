@@ -21,6 +21,11 @@
 #include "gaussians.cuh"
 #include "pano_slice.hpp"
 #include "rasterizer.cuh"
+#ifdef FLUXGS_HAVE_SFM
+#include "pipeline_cmd.hpp"
+#include "sfm_cmd.hpp"
+#include "undistort_cmd.hpp"
+#endif
 #include "video_extract.hpp"
 
 namespace {
@@ -97,6 +102,11 @@ void print_usage(const char* argv0) {
         "\nSubcommands:\n"
         "  extract                      Adaptive sharpness-based video frame extraction (uses ffmpeg)\n"
         "  slice                        Slice 2:1 equirectangular images (+ masks) into 6-cam tilted-cube rig\n"
+#ifdef FLUXGS_HAVE_SFM
+        "  sfm                          Pure-CUDA SfM (images -> COLMAP sparse/0/*.bin)\n"
+        "  undistort                    Undistort COLMAP OPENCV/FISHEYE images to clean PINHOLE\n"
+        "  pipeline                     End-to-end video/images -> sfm -> [undistort] -> train -> PLY\n"
+#endif
         "\nOptions:\n"
         "  --input <path>               COLMAP scene directory (images/ + sparse/0/*.bin)\n"
         "  --output <path>              Output directory for scene.ply (and scene.json in Phase 3)\n"
@@ -287,6 +297,28 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::strcmp(argv[1], "slice") == 0) {
             return fluxgs::run_slice_command(argc, argv);
         }
+#ifdef FLUXGS_HAVE_SFM
+        if (argc >= 2 && std::strcmp(argv[1], "sfm") == 0) {
+            return fluxgs::run_sfm_command(argc, argv);
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "undistort") == 0) {
+            return fluxgs::run_undistort_command(argc, argv);
+        }
+        std::vector<std::string> pipeline_train_args;
+        std::vector<char*> pipeline_train_argv;
+        if (argc >= 2 && std::strcmp(argv[1], "pipeline") == 0) {
+            const int prc = fluxgs::run_pipeline_command(argc, argv, pipeline_train_args);
+            if (prc != 0 || pipeline_train_args.empty()) {
+                return prc;
+            }
+            pipeline_train_argv.reserve(pipeline_train_args.size());
+            for (auto& s : pipeline_train_args) {
+                pipeline_train_argv.push_back(s.data());
+            }
+            argc = static_cast<int>(pipeline_train_argv.size());
+            argv = pipeline_train_argv.data();
+        }
+#endif
 
         CliOptions opts;
         if (!parse_args(argc, argv, opts)) {
